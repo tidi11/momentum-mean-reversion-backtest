@@ -1,0 +1,1149 @@
+---
+title: "Mini-project: Momentum and Mean Reversion - Phần E: Backtest"
+author: "24280043 - Phan Thủy Tiên; 24280116 - Vũ Thị Thúy Vy"
+date: "2026-11-23"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    df_print: paged
+---
+
+```{r setup-E, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.width = 10,
+  fig.height = 6,
+  out.width = "100%"
+)
+```
+
+# Giới thiệu
+
+Tệp này là **Phần E (backtest)** của mini-project. Phần E dùng dữ liệu `prices`, danh sách `symbols` và các hàm tính chỉ báo, tín hiệu Mean Reversion đã xây dựng ở Phần A–D trong tệp `mini_project_2_nhom_G_A_D.Rmd`. Chunk `load-AD` bên dưới chạy lại mã Phần A–D (không in kết quả) để nạp các đối tượng này; hai tệp cần nằm cùng thư mục.
+
+**Ảnh chụp dữ liệu.** Lần chạy đầu tiên lưu `prices` và `symbols` vào `prices_snapshot.rds`, kèm ngày truy vấn Yahoo Finance và `sessionInfo()`. Các lần chạy sau dùng lại ảnh chụp này thay cho dữ liệu vừa tải. Nhờ vậy kết quả không đổi nếu Yahoo điều chỉnh lại dữ liệu lịch sử. Muốn truy vấn lại, xóa tệp `.rds`. Mã Phần A–D vẫn được chạy (không in kết quả) để nạp các hàm chỉ báo.
+
+```{r load-AD, include=FALSE}
+# Nạp mã Phần A-D: truy vấn và làm sạch dữ liệu (prices, symbols) và các hàm
+# add_technical_indicators, add_momentum, add_bollinger, add_reversion_signals, sma_vec.
+# Cần kết nối Internet vì Phần A truy vấn Yahoo Finance.
+ad_script <- knitr::purl("mini_project_2_nhom_G_A_D.Rmd",
+                         output = tempfile(fileext = ".R"), documentation = 0, quiet = TRUE)
+invisible(utils::capture.output(
+  suppressMessages(suppressWarnings(source(ad_script, encoding = "UTF-8"))),
+  file = nullfile()
+))
+
+# Ảnh chụp dữ liệu: cố định prices/symbols và ghi ngày truy vấn để tái lập.
+snapshot_file <- "prices_snapshot.rds"
+if (file.exists(snapshot_file)) {
+  snap <- readRDS(snapshot_file)
+  prices <- snap$prices
+  symbols <- snap$symbols
+} else {
+  snap <- list(prices = prices, symbols = symbols, query_date = Sys.Date(),
+               session = utils::sessionInfo())
+  saveRDS(snap, snapshot_file)
+}
+data_query_date <- snap$query_date
+```
+
+Dữ liệu dùng trong báo cáo được truy vấn ngày `r format(data_query_date, "%d/%m/%Y")`.
+
+# Phần E: Backtest
+
+Phần E triển khai backtest danh mục cho ba cổ phiếu JPM, BAC và GS. Mỗi chiến lược (Momentum hoặc Mean Reversion) có một danh mục riêng với **tổng vốn ban đầu 10.000 USD**, nhưng trong từng danh mục, ba tài sản dùng chung tiền mặt và NAV. Trọng số mục tiêu được xác định sau close ngày $t$ và thực hiện tại open ngày $t+1$.
+
+**Quy ước thời gian:** Phần A–D đã phân tích năm 2025, vì vậy 2025 không còn là test độc lập. Trong Phần E, 2023 được dùng để phát triển/kiểm tra pipeline, 2024–2025 là validation để chọn tham số, và 2026 là holdout mới. Không được điều chỉnh chiến lược sau khi xem kết quả test 2026. Nếu người thực hiện đã xem dữ liệu/kết quả 2026 để ra quyết định chiến lược trước khi khóa quy tắc, giai đoạn này cũng không còn là holdout độc lập.
+
+## E.1 Đặc tả thí nghiệm, dữ liệu và chia mẫu
+
+```{r bt-config}
+# Các quy tắc và mốc thời gian được ấn định trước khi mở kết quả test.
+cfg <- list(
+  m = 252,
+  rf_annual = 0,
+  fee_bps = 10,
+  slip_bps = 5,
+  W0 = 10000,
+  train_end_date = as.Date("2023-12-31"),
+  val_end_date = as.Date("2025-12-31"),
+  test_start_date = as.Date("2026-01-01"),
+  test_end_date = as.Date("2026-11-20"),
+  warmup_rows = 151L,
+  max_momentum_assets = 2L,
+  momentum_short = 20L,
+  momentum_long = 60L,
+  momentum_lookback = 60L,
+  lambda = 0.1,
+  bb_n = 20L,
+  bb_k = 2
+)
+
+show_table <- function(x, digits = 4) {
+  if (isTRUE(getOption("knitr.in.progress"))) {
+    knitr::kable(x, digits = digits)
+  } else {
+    print(x, digits = digits)
+  }
+}
+
+# Lưu đồ thị ra PNG để chèn vào báo cáo Word (cùng nội dung với hình trong HTML).
+save_plot <- function(p, file, width = 10, height = 6) {
+  ggplot2::ggsave(file, p, width = width, height = height, dpi = 150, bg = "white")
+  invisible(file)
+}
+
+validate_ohlc <- function(data) {
+  required <- c("date", "asset", "open", "price")
+  if (!all(required %in% names(data))) {
+    stop("Dữ liệu backtest cần có date, asset, open và price.")
+  }
+  data <- as.data.frame(data)
+  data$date <- as.Date(data$date)
+  data$asset <- as.character(data$asset)
+  data$open <- as.numeric(data$open)
+  data$price <- as.numeric(data$price)
+  if (anyNA(data$date) || anyNA(data$asset) || any(data$asset == "")) {
+    stop("Date/asset bị thiếu hoặc không hợp lệ.")
+  }
+  if (any(!is.finite(data$open)) || any(data$open <= 0) ||
+      any(!is.finite(data$price)) || any(data$price <= 0)) {
+    stop("Open và adjusted close phải là số hữu hạn, dương.")
+  }
+  if (length(unique(data$asset)) != 1L) {
+    stop("validate_ohlc() nhận dữ liệu của đúng một tài sản.")
+  }
+  if (anyDuplicated(data$date)) stop("Có ngày giao dịch bị trùng trong một tài sản.")
+  data[order(data$date), , drop = FALSE]
+}
+```
+
+## E.2 Tính tín hiệu và trọng số mục tiêu cho hai chiến lược
+
+Tín hiệu được tính trên toàn bộ lịch sử `prices` trước khi lấy các ngày chung và chia mẫu. Như vậy, các chỉ báo có đủ dữ liệu warm-up và trạng thái Mean Reversion được kế thừa liên tục. Tín hiệu được xác định sau close ngày $t$; `target` tương ứng chỉ được thực hiện tại open ngày $t+1$.
+
+```{r bt-targets}
+# E.2.1 Hàm dựng tín hiệu và trọng số mục tiêu
+build_targets <- function(px) {
+  # --- Momentum: SMA20 > SMA60 và M60 > 0 (tín hiệu từng mã) ---
+  mom <- px |>
+    add_technical_indicators(
+      ma_n = 50, sma_short_n = cfg$momentum_short, sma_long_n = cfg$momentum_long,
+      ema_fast_n = 12, ema_slow_n = 26, macd_signal_n = 9, rsi_n = 14
+    ) |>
+    add_momentum(J = cfg$momentum_lookback) |>
+    dplyr::mutate(
+      # NA do warm-up -> 0: chưa đủ điều kiện nắm giữ
+      signal_momentum = dplyr::if_else(
+        is.finite(momentum) & is.finite(SMA20) & is.finite(SMA60),
+        dplyr::coalesce(investment_signal, 0L), 0L
+      ),
+      rank_key = dplyr::if_else(signal_momentum == 1L, momentum, -Inf)
+    ) |>
+    # Mỗi ngày: M60 giảm dần, hòa thì theo mã tăng dần; chọn tối đa 2 mã đủ điều kiện
+    dplyr::arrange(date, dplyr::desc(rank_key), asset) |>
+    dplyr::group_by(date) |>
+    dplyr::mutate(
+      momentum_rank = dplyr::if_else(signal_momentum == 1L,
+                                     as.integer(cumsum(signal_momentum == 1L)), 0L),
+      selected = signal_momentum == 1L & momentum_rank <= cfg$max_momentum_assets,
+      n_selected = sum(selected),
+      target_momentum = dplyr::if_else(selected, 1 / pmax(n_selected, 1L), 0)
+    ) |>
+    dplyr::ungroup() |>
+    dplyr::arrange(date, asset) |>
+    dplyr::transmute(
+      date, asset, SMA20, SMA60, momentum,
+      signal = as.integer(signal_momentum),   # tín hiệu chỉ báo (đủ điều kiện)
+      target = target_momentum                # trọng số sau xếp hạng top-2, chia đều
+    )
+
+  # --- Mean Reversion: holding đã được tính tuần tự (mua z<-2, thoát z>=0) ---
+  mr <- px |>
+    add_bollinger(n = cfg$bb_n, k = cfg$bb_k) |>
+    add_reversion_signals() |>
+    dplyr::mutate(
+      signal_mr = dplyr::case_when(signal_buy ~ 1L, signal_exit ~ -1L, TRUE ~ 0L)
+    ) |>
+    dplyr::group_by(date) |>
+    dplyr::mutate(
+      n_holding = sum(holding == 1L),
+      target_mr = dplyr::if_else(holding == 1L, 1 / pmax(n_holding, 1L), 0)
+    ) |>
+    dplyr::ungroup() |>
+    dplyr::arrange(date, asset) |>
+    dplyr::transmute(
+      date, asset, ma20, sd20, z_price, bb_lower, bb_upper,
+      signal_buy, signal_exit,
+      signal = signal_mr,                     # +1 mua, -1 thoát, 0 không sự kiện
+      holding = as.integer(holding),
+      target = target_mr                      # dựa trên holding, không chỉ tín hiệu trong ngày
+    )
+
+  list(momentum = mom, mean_reversion = mr)
+}
+
+# Tính trên toàn bộ lịch sử trước khi lọc ngày chung/chia mẫu (đủ warm-up, holding kế thừa liên tục).
+targets_full <- build_targets(prices)
+
+# E.2.2 Dữ liệu giao dịch chung: chỉ giữ ngày có đủ 3 mã, không forward-fill
+base_bt <- prices |>
+  dplyr::filter(asset %in% symbols, date <= cfg$test_end_date) |>
+  dplyr::select(date, asset, open, price, volume) |>
+  dplyr::group_by(date) |>
+  dplyr::filter(dplyr::n_distinct(asset) == length(symbols)) |>
+  dplyr::ungroup() |>
+  dplyr::arrange(date, asset)
+
+if (nrow(base_bt) == 0L || !setequal(unique(base_bt$asset), symbols)) {
+  stop("Không có đủ dữ liệu chung cho cả JPM, BAC và GS trong giai đoạn backtest.")
+}
+
+# E.2.3 Tạo hai bảng dữ liệu backtest riêng cho từng chiến lược
+
+momentum_cols <- c("date", "asset", "open", "price", "volume",
+                   "SMA20", "SMA60", "momentum", "signal", "target")
+mean_reversion_cols <- c("date", "asset", "open", "price", "volume",
+                         "ma20", "sd20", "z_price", "bb_lower", "bb_upper",
+                         "signal_buy", "signal_exit", "signal", "holding", "target")
+
+momentum_bt <- base_bt |>
+  dplyr::left_join(targets_full$momentum, by = c("date", "asset")) |>
+  dplyr::select(dplyr::all_of(momentum_cols))
+
+mean_reversion_bt <- base_bt |>
+  dplyr::left_join(targets_full$mean_reversion, by = c("date", "asset")) |>
+  dplyr::select(dplyr::all_of(mean_reversion_cols))
+
+# Khóa date-asset không trùng; cột tín hiệu/target không được NA
+for (x in list(momentum_bt, mean_reversion_bt)) {
+  if (anyDuplicated(x[c("date", "asset")])) stop("Khóa date-asset bị trùng.")
+}
+if (anyNA(momentum_bt[, c("signal", "target")])) stop("NA trong signal/target của Momentum.")
+if (anyNA(mean_reversion_bt[, c("signal_buy", "signal_exit", "signal", "holding", "target")])) {
+  stop("NA trong tín hiệu/holding/target của Mean Reversion.")
+}
+
+# E.2.4 Kiểm tra trọng số: mỗi ngày tổng = 0 (tiền mặt) hoặc 1 (đã phân bổ hết NAV)
+tol <- 1e-8
+valid_weight_sum <- function(x) {
+  all(x >= -tol & x <= 1 + tol) && all(x <= tol | abs(x - 1) <= tol)
+}
+target_check <- dplyr::full_join(
+  momentum_bt |> dplyr::group_by(date) |>
+    dplyr::summarise(total_momentum_weight = sum(target), .groups = "drop"),
+  mean_reversion_bt |> dplyr::group_by(date) |>
+    dplyr::summarise(total_mr_weight = sum(target), .groups = "drop"),
+  by = "date"
+)
+if (!valid_weight_sum(target_check$total_momentum_weight)) {
+  stop("Tổng target Momentum phải bằng 0 hoặc 1 ở mỗi ngày.")
+}
+if (!valid_weight_sum(target_check$total_mr_weight)) {
+  stop("Tổng target Mean Reversion phải bằng 0 hoặc 1 ở mỗi ngày.")
+}
+if (any(momentum_bt$target > 0 & momentum_bt$signal != 1L)) {
+  stop("Momentum: có target > 0 nhưng signal không phải 1.")
+}
+if (any((mean_reversion_bt$holding == 1L) != (mean_reversion_bt$target > 0))) {
+  stop("Mean Reversion: target phải > 0 khi và chỉ khi holding = 1.")
+}
+
+# E.2.5 Tách theo tài sản cho engine + chia train/validation/test theo thứ tự thời gian
+split_assets <- function(x) {
+  l <- split(as.data.frame(x), x$asset)
+  lapply(l[sort(names(l))], validate_ohlc)
+}
+asset_data_mom <- split_assets(momentum_bt)
+asset_data_mr  <- split_assets(mean_reversion_bt)
+
+assets <- names(asset_data_mom)
+dates  <- asset_data_mom[[1]]$date
+
+# Mọi tài sản, ở cả hai chiến lược, phải có cùng lịch ngày.
+all_date_sets <- c(lapply(asset_data_mom, `[[`, "date"), lapply(asset_data_mr, `[[`, "date"))
+if (!all(vapply(all_date_sets, identical, logical(1), dates))) {
+  stop("Lịch giao dịch của các tài sản/chiến lược chưa đồng nhất.")
+}
+
+train_end_idx <- which(dates <= cfg$train_end_date)
+val_end_idx   <- which(dates <= cfg$val_end_date)
+test_end_idx  <- which(dates <= cfg$test_end_date)
+if (length(train_end_idx) == 0L || length(val_end_idx) == 0L || length(test_end_idx) == 0L) {
+  stop("Không đủ ngày để tạo các mẫu train/validation/test theo cấu hình.")
+}
+
+split_idx <- list(
+  train_start = cfg$warmup_rows,
+  train_end   = max(train_end_idx),
+  val_start   = max(train_end_idx) + 1L,
+  val_end     = max(val_end_idx),
+  test_start  = max(val_end_idx) + 1L,
+  test_end    = max(test_end_idx),
+  n           = max(test_end_idx)
+)
+
+if (split_idx$train_start >= split_idx$train_end ||
+    split_idx$train_end >= split_idx$val_end ||
+    split_idx$val_end >= split_idx$test_end ||
+    split_idx$test_start > split_idx$test_end ||
+    dates[split_idx$test_start] < cfg$test_start_date) {
+  stop("Không đủ quan sát hoặc mốc ngày không hợp lệ để chia train/validation/test.")
+}
+
+split_table <- tibble::tibble(
+  sample    = c("Train: development", "Validation: chọn tham số", "Test: holdout 2026"),
+  first_row = c(split_idx$train_start, split_idx$val_start, split_idx$test_start),
+  last_row  = c(split_idx$train_end,   split_idx$val_end,   split_idx$test_end)
+) |>
+  dplyr::mutate(first_date = dates[first_row], last_date = dates[last_row],
+                n_sessions = last_row - first_row + 1L)
+show_table(split_table)
+
+# Tóm tắt target và kiểm tra gap qua đêm (phiên cần xem thủ công).
+target_summary <- target_check |>
+  dplyr::summarise(
+    n_dates = dplyr::n(),
+    momentum_cash_dates = sum(total_momentum_weight <= tol),
+    mean_reversion_cash_dates = sum(total_mr_weight <= tol),
+    max_momentum_weight = max(total_momentum_weight),
+    max_mean_reversion_weight = max(total_mr_weight)
+  )
+show_table(target_summary)
+
+gap_check <- dplyr::bind_rows(lapply(asset_data_mom, function(d) {
+  gap <- d$open[-1] / d$price[-nrow(d)] - 1
+  tibble::tibble(
+    asset = d$asset[1],
+    max_abs_gap = max(abs(gap), na.rm = TRUE),
+    n_gap_over_10pct = sum(abs(gap) > 0.10, na.rm = TRUE),
+    n_zero_volume = sum(d$volume <= 0, na.rm = TRUE)
+  )
+}))
+show_table(gap_check)
+
+# Xem trước hai bảng
+cat("\n--- Bảng Momentum (xem trước) ---\n")
+show_table(utils::tail(momentum_bt, 6))
+cat("\n--- Bảng Mean Reversion (xem trước) ---\n")
+show_table(utils::tail(mean_reversion_bt, 6))
+
+# Lưu hai bảng đầu vào cho engine.
+write.csv(momentum_bt, "momentum_backtest_input.csv", row.names = FALSE)
+write.csv(mean_reversion_bt, "mean_reversion_backtest_input.csv", row.names = FALSE)
+```
+
+**Hai bảng đầu vào cho engine:** `momentum_bt` gồm `date, asset, open, price, volume`, `SMA20, SMA60, momentum`, `signal` (mã đủ điều kiện SMA20 > SMA60 và M60 > 0) và `target` (chia đều cho tối đa 2 mã có M60 cao nhất trong các mã đủ điều kiện). `mean_reversion_bt` gồm `date, asset, open, price, volume`, `ma20, sd20, z_price, bb_lower, bb_upper`, `signal_buy, signal_exit`, `signal` (+1 mua, -1 thoát, 0 không sự kiện), `holding` và `target` (chia đều cho các mã có holding = 1). Tín hiệu tại close ngày $t$ chỉ được thực hiện ở open ngày $t+1$. Hai chiến lược được backtest riêng, mỗi chiến lược có 10.000 USD dùng chung cho cả ba mã. Phần D vẫn là ảnh chụp phân bổ cuối năm 2025 theo tham số cơ sở 20/60 và n=20, k=2; nếu validation thay đổi tham số, cần tính lại tín hiệu/target với bộ tham số đã khóa trước khi mở test.
+
+## E.3 Engine theo sự kiện: next-open, tiền mặt và holdings
+
+Engine mở rộng 3 tài sản dùng **chung một khoản tiền mặt và một NAV**. Mỗi chiến lược gọi engine riêng, với vốn $W_0 = 10.000$ USD.
+
+**Thời điểm.** Tại open ngày $t$, engine dùng trọng số $w_{j,t-1}$ (tính sau close ngày $t-1$). NAV trước lệnh là $V_t^- = B_{t-1} + \sum_j h_{j,t-1} O_{j,t}$.
+
+**Định cỡ sau chi phí.** Với $a = f + s$ (phí + slippage), $x_j^- = h_{j,t-1} O_{j,t}$ và $\sum_j |w_j| \le 1$, NAV sau chi phí $V_t^+$ là nghiệm của
+$$V_t^+ = V_t^- - a \sum_j \left| w_{j,t-1} V_t^+ - x_j^- \right|, \qquad h_{j,t} O_{j,t} = w_{j,t-1} V_t^+ .$$
+**Kế toán** (cộng theo tài sản): $P^{exec}_{j} = O_j[1 + s\,\mathrm{sign}(\Delta h_j)]$, $F = f\sum_j|\Delta h_j|O_j$, $S = s\sum_j|\Delta h_j|O_j$, $B_t = B_t^- - \sum_j \Delta h_j P^{exec}_j - F$, $W_t = B_t + \sum_j h_j P_{j,t}$. P&L gộp là $\sum_j [h^-_j (O_j - P_{j,t-1}) + h_j (P_{j,t} - O_j)]$, và $W_t - W_{t-1} = \Pi^{gross}_t - K_t$. Turnover gộp là $\sum_j |q_j|$ với $q_j = \Delta h_j O_j / V_t^-$.
+```{r bt-engine}
+# Nghiệm V+ (NAV sau chi phí) của V+ = V- - a * sum|w*V+ - x_old|.
+solve_post_cost_nav <- function(V_minus, w, x_old, a) {
+  if (a == 0) return(V_minus)
+  eps <- 1e-12 * V_minus
+  V <- V_minus
+  for (it in seq_len(100L)) {
+    z <- w * V - x_old
+    d <- sign(z) * (abs(z) > eps)           # dấu lệnh, 0 nếu không cần giao dịch
+    V_new <- (V_minus + a * sum(d * x_old)) / (1 + a * sum(d * w))
+    if (abs(V_new - V) <= 1e-13 * V_minus) { V <- V_new; break }
+    V <- V_new
+  }
+  resid <- V + a * sum(abs(w * V - x_old)) - V_minus
+  if (abs(resid) > 1e-9 * V_minus) {
+    g <- function(v) v + a * sum(abs(w * v - x_old)) - V_minus
+    V <- stats::uniroot(g, lower = 0, upper = V_minus, tol = 1e-14)$root
+  }
+  V
+}
+
+backtest_portfolio <- function(asset_data, start = 2L, end = NULL,
+                               fee_bps = cfg$fee_bps, slip_bps = cfg$slip_bps,
+                               W0 = cfg$W0) {
+  assets <- names(asset_data)
+  dates <- asset_data[[1]]$date
+  N <- length(dates)
+  if (is.null(end)) end <- N
+  same_dates <- vapply(asset_data, function(d) identical(d$date, dates), logical(1))
+  if (!all(same_dates)) stop("Các tài sản phải có cùng lịch ngày.")
+
+  get_mat <- function(col) {
+    m <- vapply(asset_data, function(d) as.numeric(d[[col]]), numeric(N))
+    matrix(m, nrow = N, dimnames = list(NULL, assets))
+  }
+  OPEN <- get_mat("open"); CLOSE <- get_mat("price")
+  TARGET <- get_mat("target"); SIGNAL <- get_mat("signal")
+
+  stopifnot(
+    start >= 2, end <= N, start <= end,
+    fee_bps >= 0, slip_bps >= 0, fee_bps + slip_bps < 10000, W0 > 0,
+    all(is.finite(OPEN)), all(is.finite(CLOSE)), all(is.finite(TARGET)),
+    all(rowSums(abs(TARGET)) <= 1 + 1e-8)
+  )
+
+  f <- fee_bps / 10000; s <- slip_bps / 10000; a <- f + s
+  J <- length(assets)
+  h <- setNames(numeric(J), assets)     
+  cash <- nav_prev <- W0                    
+  summ <- vector("list", end - start + 1L)
+  det <- vector("list", end - start + 1L)
+
+  for (i in seq.int(start, end)) {
+    k <- i - start + 1L
+    old_h <- h
+    O <- OPEN[i, ]; C <- CLOSE[i, ]; Cprev <- CLOSE[i - 1L, ]
+    w <- TARGET[i - 1L, ]                  
+
+    x_old <- old_h * O
+    nav_open <- cash + sum(x_old)
+    if (nav_open <= 0) stop("NAV không dương trước giao dịch; dừng backtest.")
+
+    nav_after <- solve_post_cost_nav(nav_open, w, x_old, a)
+    h_new <- (w * nav_after) / O
+    delta_h <- h_new - old_h
+    delta_h[abs(delta_h) * O <= 1e-12 * nav_open] <- 0#Các thay đổi quá nhỏ được gán về 0.
+    h <- old_h + delta_h
+    
+    traded <- abs(delta_h) * O
+    fee <- traded * f
+    slip <- traded * s
+    exec_price <- O * (1 + sign(delta_h) * s)
+    cash <- cash - sum(delta_h * exec_price) - sum(fee)
+    nav <- cash + sum(h * C)
+    if (nav <= 0) stop("NAV không dương cuối phiên; mô hình mất khả năng thanh toán.")
+
+    gross_j <- old_h * (O - Cprev) + h * (C - O)
+    q <- delta_h * O / nav_open
+    #mỗi mã một dòng
+    det[[k]] <- data.frame(
+      date = dates[i], signal_date = dates[i - 1L], asset = assets,
+      signal = SIGNAL[i - 1L, ], target = w,
+      open = O, close = C, exec_price = exec_price,
+      old_h = old_h, holdings = h, delta_h = delta_h,
+      nav_open = nav_open, nav_open_after_cost = nav_after,
+      w_pre = x_old / nav_open, q = q, turnover = abs(q),
+      fee = fee, slippage = slip, cost = fee + slip, gross_pnl = gross_j,
+      value_close = h * C,
+      row.names = NULL, stringsAsFactors = FALSE
+    )
+    #một dòng cho cả danh mục
+    summ[[k]] <- data.frame(
+      date = dates[i], signal_date = dates[i - 1L],
+      target_total = sum(abs(w)),
+      nav_prev = nav_prev, nav_open = nav_open, nav_open_after_cost = nav_after,
+      cash = cash, invested_value = sum(h * C), nav = nav,
+      turnover = sum(abs(q)), n_orders = sum(abs(delta_h) > 1e-10),
+      fee = sum(fee), slippage = sum(slip), cost = sum(fee + slip),
+      gross_pnl = sum(gross_j),
+      gross_return = sum(gross_j) / nav_prev,
+      net_return = nav / nav_prev - 1
+    )
+    nav_prev <- nav
+  }
+  list(summary = do.call(rbind, summ), detail = do.call(rbind, det))
+}
+```
+
+Engine tính phí cả lệnh mở đầu và không thanh lý bắt buộc cuối đoạn (NAV cuối là mark-to-market). Phí và slippage chỉ phát sinh khi có lệnh. **Engine tái cân bằng mỗi phiên:** trọng số trôi do giá thay đổi được đưa về mục tiêu tại open mỗi phiên, kể cả khi mục tiêu không đổi. Vì vậy danh mục chia đều nhiều mã có các lệnh tái cân bằng nhỏ, được đếm trong `n_orders` và `turnover`. Engine không có chế độ "chỉ giao dịch khi mục tiêu đổi".
+
+Mỗi đoạn đánh giá (train, validation, test) bắt đầu với tiền mặt $W_0$ và không có cổ phiếu. Tuy vậy, mục tiêu của phiên đầu đoạn được kế thừa từ tín hiệu tính trên toàn lịch sử, nên cả hai chiến lược có thể mở vị thế ngay ở open phiên đầu tiên.
+
+## E.4 Kiểm thử engine trước khi đọc hiệu quả
+
+Các kiểm thử dưới đây **không chạy trên test 2026.** Kiểm thử 1–6 kiểm tra engine với target cho trước. Kiểm thử 7 (nhân quả ở tầng tín hiệu) nằm ở E.6, ngay sau khi định nghĩa các hàm dựng target theo tham số.
+
+```{r bt-engine-tests}
+mk_toy <- function(asset, open, price, target) {
+  data.frame(date = as.Date("2020-01-01") + seq_along(open) - 1L, asset = asset,
+             open = open, price = price, signal = target, target = target)
+}
+
+# 1. Timing: mua ở open 110, định giá close 121 -> +10%, không phải +21%.
+toy <- list(
+  A = mk_toy("A", c(100, 110, 110, 110), c(100, 121, 110, 110), c(1, 0, 0, 0)),
+  B = mk_toy("B", rep(100, 4), rep(100, 4), rep(0, 4))
+)
+r1 <- backtest_portfolio(toy, start = 2, end = 2, fee_bps = 0, slip_bps = 0, W0 = 100)
+stopifnot(abs(r1$summary$net_return - 0.1) < 1e-12)
+
+# 2.Lợi nhuận mọi phiên phải bằng 0 vì giá không đổi và không có chi phí.
+flat <- list(
+  A = mk_toy("A", rep(100, 4), rep(100, 4), c(1, 0, 0, 0)),
+  B = mk_toy("B", rep(100, 4), rep(100, 4), c(0, 1, 1, 1))
+)
+r2 <- backtest_portfolio(flat, start = 2, end = 3, fee_bps = 0, slip_bps = 0, W0 = 100)
+stopifnot(all(abs(r2$summary$net_return) < 1e-12),
+          abs(r2$summary$turnover[1] - 1) < 1e-12,
+          abs(r2$summary$turnover[2] - 2) < 1e-12)
+
+# 3. Mục tiêu = 0: không giao dịch, không chi phí, NAV = W0.
+zero <- list(A = mk_toy("A", rep(100, 4), rep(100, 4), rep(0, 4)),
+             B = mk_toy("B", rep(100, 4), rep(100, 4), rep(0, 4)))
+r3 <- backtest_portfolio(zero, start = 2, end = 4)
+stopifnot(all(r3$summary$cost == 0), all(r3$detail$delta_h == 0),
+          all(abs(r3$summary$nav - cfg$W0) < 1e-9))
+
+# 4. Kiểm tra chi phí,công thức NAV sau chi phí.
+one <- list(A = mk_toy("A", rep(100, 3), rep(100, 3), c(1, 1, 1)),
+            B = mk_toy("B", rep(100, 3), rep(100, 3), rep(0, 3)))
+r4 <- backtest_portfolio(one, start = 2, end = 2, fee_bps = 10, slip_bps = 5, W0 = 10000)
+stopifnot(abs(r4$summary$nav - 10000 / 1.0015) < 1e-8,
+          abs(r4$summary$cost - 0.0015 * 10000 / 1.0015) < 1e-8)
+
+# 5. Sổ kế toán trên dữ liệu thật (đoạn train) cho cả hai chiến lược.
+audit_engine <- function(res) {
+  s <- res$summary; d <- res$detail
+  stopifnot(
+    max(abs(s$nav - (s$cash + s$invested_value))) < 1e-7,
+    max(abs(s$nav - s$nav_prev - s$gross_pnl + s$cost)) < 1e-7,
+    max(abs(d$holdings * d$open / d$nav_open_after_cost - d$target)) < 1e-9,
+    max(abs(tapply(d$gross_pnl, d$date, sum) - s$gross_pnl)) < 1e-7
+  )
+  invisible(TRUE)
+}
+bt_mom_train <- backtest_portfolio(asset_data_mom, start = split_idx$train_start,
+                                   end = split_idx$train_end)
+bt_mr_train  <- backtest_portfolio(asset_data_mr, start = split_idx$train_start,
+                                   end = split_idx$train_end)
+audit_engine(bt_mom_train)
+audit_engine(bt_mr_train)
+
+# 6. Đổi giá tương lai (sau phiên 600) không được sửa nhật ký quá khứ.
+shift_future <- function(ad, from = 601L) {
+  lapply(ad, function(d) {
+    idx <- seq.int(from, nrow(d))
+    d$open[idx] <- d$open[idx] * 1.5
+    d$price[idx] <- d$price[idx] * 1.5
+    d
+  })
+}
+stopifnot(isTRUE(all.equal(
+  backtest_portfolio(asset_data_mom, start = split_idx$train_start, end = 600L)$summary,
+  backtest_portfolio(shift_future(asset_data_mom), start = split_idx$train_start, end = 600L)$summary
+)))
+
+cat("Engine danh mục: các kiểm thử timing, chi phí và kế toán đã đạt.\n")
+```
+
+## E.5 Đo hiệu quả cho danh mục
+
+Với $T$ phiên đánh giá và $m = 252$ phiên/năm, $r_t$ là `net_return` của danh mục:
+
+- Đường vốn: $W_t = W_0 \prod_{j \le t}(1 + r_j)$; tổng lợi nhuận $W_T/W_0 - 1$; $\text{CAGR} = (W_T/W_0)^{m/T} - 1$.
+- Biến động năm hóa $\sqrt{m}\, s_r$ với $s_r$ là độ lệch chuẩn mẫu; Sharpe $= \sqrt{m}\,\bar e / s_e$ với $e_t = r_t - r_f/m$.
+- Drawdown tính cả vốn ban đầu vào đỉnh lũy kế: $\text{MDD} = \min_t (W_t/H_t - 1)$; Calmar $= \text{CAGR}/|\text{MDD}|$.
+- Turnover gộp trung bình theo phiên (tổng $|q_j|$ trên cả ba mã) và năm hóa $= m \times$ trung bình.
+- Sai số chuẩn xấp xỉ của Sharpe năm hóa (Lo, 2002, giả định lợi nhuận IID): $\text{SE}(\widehat{SR}) \approx \sqrt{(1 + \widehat{SR}^2/2)/(T/m)}$. Với khoảng 2 năm validation và Sharpe 1–2, SE vào khoảng 0,7–1,3.
+- `target_changes` đếm mọi lần target của một mã thay đổi, kể cả khi trọng số đổi từ 1/2 lên 1. Vì vậy `target_changes / 2` chỉ là cận trên của số vòng giao dịch. `entries` đếm đúng số lần một mã chuyển từ target 0 sang target > 0, tức số lần vào lệnh. `exposure` là tỷ lệ phiên có vị thế.
+
+```{r bt-performance}
+performance_portfolio <- function(res, m = cfg$m, rf_annual = cfg$rf_annual) {
+  s <- res$summary
+  d <- res$detail
+  r <- s$net_return
+  stopifnot(length(r) >= 2, all(is.finite(r)), all(r > -1))
+
+  wealth <- c(1, cumprod(1 + r)) 
+  dd <- wealth / cummax(wealth) - 1
+  excess <- r - rf_annual / m
+  sr <- if (sd(excess) > 1e-12) sqrt(m) * mean(excess) / sd(excess) else NA_real_
+  cagr <- tail(wealth, 1)^(m / length(r)) - 1
+
+  # Đoạn liên tục có vị thế (tổng |target| > 0)
+  run <- rle(s$target_total > 1e-12)
+  occupied <- run$lengths[run$values]
+  # Số lần target của từng mã thay đổi cộng trên ba mã
+  target_changes <- sum(vapply(split(d$target, d$asset),
+                               function(x) sum(diff(c(0, x)) != 0), numeric(1)))
+  # Số lần vào lệnh: target của một mã chuyển từ 0 sang > 0
+  entries <- sum(vapply(split(d$target, d$asset),
+                        function(x) { on <- x > 1e-12; sum(on & !c(FALSE, on[-length(on)])) },
+                        numeric(1)))
+  n_years <- length(r) / m
+  sharpe_se <- if (is.finite(sr)) sqrt((1 + sr^2 / 2) / n_years) else NA_real_
+
+  data.frame(
+    total_return = tail(wealth, 1) - 1,
+    CAGR = cagr,
+    volatility = sd(r) * sqrt(m),
+    Sharpe = sr,
+    Sharpe_se = sharpe_se,
+    MDD = min(dd),
+    Calmar = if (min(dd) < 0) cagr / abs(min(dd)) else NA_real_,
+    turnover_mean = mean(s$turnover),
+    turnover_annual = m * mean(s$turnover),
+    orders = sum(s$n_orders),
+    target_changes = target_changes,
+    entries = entries,
+    exposure = mean(s$target_total > 1e-12),
+    mean_spell_sessions = if (length(occupied)) mean(occupied) else NA_real_,
+    total_cost_cash = sum(s$cost)
+  )
+}
+
+```
+## E.6 Chọn tham số trên validation và khóa quy tắc
+
+Lưới tham số, tiêu chí chọn và quy tắc hòa được **khai báo trước** khi chạy:
+
+- **Momentum:** (SMA ngắn, SMA dài) $\in \{10, 20, 30\} \times \{60, 100\}$ và $J \in \{60, 120\}$: 12 cấu hình.
+- **Mean Reversion:** $n \in \{10, 20, 30\}$ và $k \in \{1{,}5;\ 2;\ 2{,}5\}$: 9 cấu hình. Quy tắc thoát $z \ge 0$ giữ nguyên.
+- **Tiêu chí:** $J(\theta) = \text{Sharpe}_{net} - \lambda \cdot \overline{TO}_{gross}$ với $\lambda = 0{,}1$ và $\overline{TO}$ là turnover trung bình theo phiên. Hòa thì lấy cấu hình đứng trước trong thứ tự lưới. *Lưu ý:* turnover trung bình theo phiên chỉ cỡ 0,05–0,13, nên phần phạt $\lambda \cdot \overline{TO}$ chỉ khoảng 0,005–0,013, trong khi Sharpe cỡ 1–2. Trên thực tế, tiêu chí này gần như chọn theo Sharpe net. Chi phí giao dịch đã nằm trong Sharpe net, còn phần phạt chỉ đóng vai trò phân xử khi Sharpe gần bằng nhau.
+- **Dữ liệu:** chỉ dùng đến hết validation (31/12/2025). Test 2026 chưa được mở. Hai chiến lược được chọn tham số **độc lập**, mỗi chiến lược một danh mục 10.000 USD.
+
+Vì `build_targets()` ở E.2 đọc tham số cố định từ `cfg`, phần này viết hai hàm mới nhận tham số làm đối số, rồi kiểm tra chúng cho kết quả **trùng** với E.2 ở cấu hình cơ sở.
+
+```{r bt-grid-functions}
+# --- Hàm dựng target theo tham số (dùng sma_vec, add_bollinger từ Phần C) ---
+momentum_targets_grid <- function(px, short, long, J,
+                                  max_assets = cfg$max_momentum_assets) {
+  stopifnot(short < long)
+  J <- as.integer(J)
+  px |>
+    dplyr::arrange(asset, date) |>
+    dplyr::group_by(asset) |>
+    dplyr::mutate(
+      sma_s = sma_vec(price, short),
+      sma_l = sma_vec(price, long),
+      mom = price / dplyr::lag(price, J) - 1,
+      signal = dplyr::if_else(
+        is.finite(sma_s) & is.finite(sma_l) & is.finite(mom),
+        as.integer(sma_s > sma_l & mom > 0), 0L
+      )
+    ) |>
+    dplyr::ungroup() |>
+    dplyr::mutate(rank_key = dplyr::if_else(signal == 1L, mom, -Inf)) |>
+    dplyr::arrange(date, dplyr::desc(rank_key), asset) |>
+    dplyr::group_by(date) |>
+    dplyr::mutate(
+      rk = cumsum(signal == 1L),
+      sel = signal == 1L & rk <= max_assets,
+      target = dplyr::if_else(sel, 1 / pmax(sum(sel), 1L), 0)
+    ) |>
+    dplyr::ungroup() |>
+    dplyr::arrange(date, asset) |>
+    dplyr::select(date, asset, signal, target)
+}
+
+holding_vec <- function(z, k) {
+  state <- 0L
+  holding <- integer(length(z))
+  buy <- exit <- logical(length(z))
+  for (i in seq_along(z)) {
+    if (!is.na(z[i])) {
+      if (state == 0L && z[i] < -k) {
+        buy[i] <- TRUE; state <- 1L
+      } else if (state == 1L && z[i] >= 0) {
+        exit[i] <- TRUE; state <- 0L
+      }
+    }
+    holding[i] <- state
+  }
+  list(holding = holding, buy = buy, exit = exit)
+}
+
+mr_targets_grid <- function(px, n, k) {
+  px |>
+    add_bollinger(n = n, k = k) |>
+    dplyr::arrange(asset, date) |>
+    dplyr::group_by(asset) |>
+    dplyr::group_modify(function(.x, .y) {
+      r <- holding_vec(.x$z_price, k)
+      .x$holding <- r$holding
+      .x$signal <- ifelse(r$buy, 1L, ifelse(r$exit, -1L, 0L))
+      .x
+    }) |>
+    dplyr::ungroup() |>
+    dplyr::group_by(date) |>
+    dplyr::mutate(target = dplyr::if_else(holding == 1L,
+                                          1 / pmax(sum(holding == 1L), 1L), 0)) |>
+    dplyr::ungroup() |>
+    dplyr::arrange(date, asset) |>
+    dplyr::select(date, asset, signal, target)
+}
+
+# Ghép giá + signal/target rồi tách theo tài sản cho engine.
+make_asset_data <- function(base, tgt) {
+  x <- dplyr::left_join(base, tgt, by = c("date", "asset"))
+  if (anyNA(x[, c("signal", "target")])) stop("NA trong signal/target sau khi ghép.")
+  split_assets(x)
+}
+
+# Kiểm tra lại ở cấu hình cơ sở, hai hàm mới phải trùng với E.2.
+chk_mom <- momentum_targets_grid(prices, 20, 60, 60) |>
+  dplyr::inner_join(targets_full$momentum, by = c("date", "asset"),
+                    suffix = c("_new", "_e2"))
+chk_mr <- mr_targets_grid(prices, 20, 2) |>
+  dplyr::inner_join(targets_full$mean_reversion, by = c("date", "asset"),
+                    suffix = c("_new", "_e2"))
+stopifnot(
+  nrow(chk_mom) > 0, max(abs(chk_mom$target_new - chk_mom$target_e2)) < 1e-12,
+  all(chk_mom$signal_new == chk_mom$signal_e2),
+  nrow(chk_mr) > 0, max(abs(chk_mr$target_new - chk_mr$target_e2)) < 1e-12,
+  all(chk_mr$signal_new == chk_mr$signal_e2)
+)
+cat("Hàm quét lưới trùng với E.2 ở cấu hình cơ sở.\n")
+```
+
+**Kiểm thử 7: nhân quả ở tầng tín hiệu.** Kiểm thử 6 chỉ kiểm tra engine khi target đã cố định. Bước xếp hạng Momentum và máy trạng thái Mean Reversion là nơi dễ lọt thông tin tương lai nhất. Vì vậy, kiểm thử này nhân giá (open và price) sau một ngày cắt với nhiễu ngẫu nhiên khác nhau cho từng mã, đủ để đảo thứ hạng M60 và kích hoạt tín hiệu z. Sau đó dựng lại target và yêu cầu mọi `signal`, `target` (và `holding` của E.2) đến ngày cắt **không đổi**. Kiểm thử chạy cho `build_targets()` ở E.2 và cho hai hàm `*_targets_grid()` ở nhiều cấu hình. Chỉ dùng dữ liệu đến hết validation, không chạm vào test 2026.
+
+```{r bt-signal-causality}
+perturb_after <- function(px, cutoff, seed = 1L) {
+  set.seed(seed)
+  px <- as.data.frame(px)
+  idx <- which(px$date > cutoff)
+  # Nhiễu nhân theo từng (ngày, mã): làm thay đổi cả xu hướng lẫn thứ hạng giữa các mã.
+  shock <- exp(stats::rnorm(length(idx), mean = 0, sd = 0.08))
+  price_cols <- intersect(c("open", "high", "low", "close", "price", "adjusted"), names(px))
+  for (cc in price_cols) px[[cc]][idx] <- px[[cc]][idx] * shock
+  px
+}
+
+same_until <- function(a, b, cutoff, cols) {
+  a <- dplyr::filter(as.data.frame(a), date <= cutoff) |> dplyr::arrange(date, asset)
+  b <- dplyr::filter(as.data.frame(b), date <= cutoff) |> dplyr::arrange(date, asset)
+  nrow(a) > 0 && identical(a[c("date", "asset")], b[c("date", "asset")]) &&
+    isTRUE(all.equal(a[cols], b[cols], tolerance = 0, check.attributes = FALSE))
+}
+
+px_causal <- prices |> dplyr::filter(date <= cfg$val_end_date)
+causal_cutoffs <- as.Date(c("2024-06-28", "2025-03-31"))
+mom_cfgs <- list(c(short = 20, long = 60, J = 60), c(short = 10, long = 100, J = 120),
+                 c(short = 30, long = 60, J = 120))
+mr_cfgs  <- list(c(n = 20, k = 2), c(n = 10, k = 1.5), c(n = 30, k = 2.5))
+
+causal_results <- list()
+for (cut in as.list(causal_cutoffs)) {
+  px_shift <- perturb_after(px_causal, cut)
+
+  # E.2: build_targets() với tham số cơ sở
+  e2_a <- build_targets(px_causal); e2_b <- build_targets(px_shift)
+  causal_results[[length(causal_results) + 1L]] <- data.frame(
+    cutoff = cut, fun = "build_targets (Momentum)", config = "20/60, J=60",
+    pass = same_until(e2_a$momentum, e2_b$momentum, cut, c("signal", "target")))
+  causal_results[[length(causal_results) + 1L]] <- data.frame(
+    cutoff = cut, fun = "build_targets (Mean Reversion)", config = "n=20, k=2",
+    pass = same_until(e2_a$mean_reversion, e2_b$mean_reversion, cut,
+                      c("signal", "holding", "target")))
+
+  for (p in mom_cfgs) {
+    a <- momentum_targets_grid(px_causal, p[["short"]], p[["long"]], p[["J"]])
+    b <- momentum_targets_grid(px_shift,  p[["short"]], p[["long"]], p[["J"]])
+    causal_results[[length(causal_results) + 1L]] <- data.frame(
+      cutoff = cut, fun = "momentum_targets_grid",
+      config = sprintf("%d/%d, J=%d", p[["short"]], p[["long"]], p[["J"]]),
+      pass = same_until(a, b, cut, c("signal", "target")))
+  }
+  for (p in mr_cfgs) {
+    a <- mr_targets_grid(px_causal, p[["n"]], p[["k"]])
+    b <- mr_targets_grid(px_shift,  p[["n"]], p[["k"]])
+    causal_results[[length(causal_results) + 1L]] <- data.frame(
+      cutoff = cut, fun = "mr_targets_grid",
+      config = sprintf("n=%d, k=%.1f", p[["n"]], p[["k"]]),
+      pass = same_until(a, b, cut, c("signal", "target")))
+  }
+
+  # Kiểm tra nhiễu có tác dụng: target sau ngày cắt phải thay đổi ở ít nhất một cấu hình.
+  a <- momentum_targets_grid(px_causal, 20, 60, 60)
+  b <- momentum_targets_grid(px_shift, 20, 60, 60)
+  stopifnot(!identical(a$target[a$date > cut], b$target[b$date > cut]))
+}
+causal_table <- do.call(rbind, causal_results)
+show_table(causal_table)
+if (!all(causal_table$pass)) stop("Kiểm thử nhân quả tầng tín hiệu không đạt.")
+cat("Kiểm thử 7: tín hiệu và target đến ngày cắt không phụ thuộc giá tương lai.\n")
+```
+
+```{r bt-grid-run}
+# --- Khai báo trước lưới (không đổi sau khi xem kết quả) ---
+mom_grid <- expand.grid(short = c(10, 20, 30), long = c(60, 100), J = c(60, 120))
+mr_grid  <- expand.grid(n = c(10, 20, 30), k = c(1.5, 2, 2.5))
+# --- Chỉ dùng dữ liệu đến hết validation ---
+px_dev   <- prices |> dplyr::filter(date <= cfg$val_end_date)
+base_dev <- base_bt |> dplyr::filter(date <= cfg$val_end_date)
+stopifnot(nrow(base_dev) == split_idx$val_end * length(symbols))
+
+eval_on_validation <- function(tgt) {
+  ad <- make_asset_data(base_dev, tgt)
+  res <- backtest_portfolio(ad, start = split_idx$val_start, end = split_idx$val_end)
+  list(res = res, perf = performance_portfolio(res))
+}
+
+run_grid <- function(grid, target_fun) {
+  runs <- lapply(seq_len(nrow(grid)), function(j) {
+    out <- eval_on_validation(do.call(target_fun, c(list(px = px_dev), as.list(grid[j, ]))))
+    out$perf <- cbind(grid[j, , drop = FALSE], out$perf)
+    out
+  })
+  perf <- do.call(rbind, lapply(runs, `[[`, "perf"))
+  perf$objective <- perf$Sharpe - cfg$lambda * perf$turnover_mean
+  list(perf = perf, runs = runs)
+}
+
+mom_out <- run_grid(mom_grid, momentum_targets_grid)
+mr_out  <- run_grid(mr_grid, mr_targets_grid)
+
+mom_val <- mom_out$perf
+mom_val$baseline <- mom_val$short == 20 & mom_val$long == 60 & mom_val$J == 60
+mr_val <- mr_out$perf
+mr_val$baseline <- mr_val$n == 20 & mr_val$k == 2
+
+# Chọn theo tiêu chí đã khai báo,cấu hình không hợp lệ (Sharpe NA) bị loại.
+pick_best <- function(perf) {
+  score <- ifelse(is.finite(perf$objective), perf$objective, -Inf)
+  if (all(is.infinite(score))) stop("Không có cấu hình hợp lệ.")
+  which.max(score) # hòa thì cấu hình đứng trước trong lưới
+}
+mom_best <- pick_best(mom_val)
+mr_best  <- pick_best(mr_val)
+mom_val$chosen <- seq_len(nrow(mom_val)) == mom_best
+mr_val$chosen  <- seq_len(nrow(mr_val)) == mr_best
+
+cat("\n--- Momentum: toàn bộ lưới trên validation ---\n")
+show_table(mom_val[, c("short", "long", "J", "Sharpe", "Sharpe_se", "CAGR", "MDD",
+                       "turnover_mean", "turnover_annual", "orders", "entries",
+                       "objective", "chosen")])
+cat("\n--- Mean Reversion: toàn bộ lưới trên validation ---\n")
+show_table(mr_val[, c("n", "k", "Sharpe", "Sharpe_se", "CAGR", "MDD",
+                      "turnover_mean", "turnover_annual", "orders", "target_changes", "entries",
+                      "objective", "chosen")])
+
+# Độ lớn phần phạt turnover so với Sharpe (để diễn giải tiêu chí chọn).
+penalty_range <- range(cfg$lambda * c(mom_val$turnover_mean, mr_val$turnover_mean))
+cat(sprintf("Phần phạt lambda*TO nằm trong [%.4f, %.4f].\n", penalty_range[1], penalty_range[2]))
+
+write.csv(mom_val, "validation_grid_momentum.csv", row.names = FALSE)
+write.csv(mr_val, "validation_grid_mean_reversion.csv", row.names = FALSE)
+```
+Năm 2025 đã được xem ở Phần A–D nên validation không hoàn toàn sạch, và 2026 mới là holdout thật. Các mục E.7 trở đi (mở test một lần, so với benchmark buy-and-hold) sẽ dùng `asset_data_mom_locked` và `asset_data_mr_locked`.
+
+Bốn đồ thị dưới đây giúp đánh giá: (1–2) bề mặt điểm mục tiêu của Momentum và của Mean Reversion, để xem điểm tốt tập trung tại một ô hay lan rộng; (3) đánh đổi giữa Sharpe và turnover của mọi cấu hình; (4) đường vốn validation của cấu hình được chọn so với cấu hình cơ sở.
+
+```{r bt-grid-plots, fig.height=7}
+# 1. Bề mặt điểm mục tiêu (ô viền đỏ = cấu hình được chọn).
+p_mom <- ggplot2::ggplot(mom_val, ggplot2::aes(factor(short), factor(long), fill = objective)) +
+  ggplot2::geom_tile(color = "white") +
+  ggplot2::geom_tile(data = subset(mom_val, chosen), fill = NA, color = "red", linewidth = 1.4) +
+  ggplot2::geom_text(ggplot2::aes(label = sprintf("%.2f", objective))) +
+  ggplot2::facet_wrap(~ J, labeller = ggplot2::label_both) +
+  ggplot2::scale_fill_gradient2(low = "firebrick", mid = "white", high = "steelblue",
+                                midpoint = 0, na.value = "grey85") +
+  ggplot2::labs(title = "Momentum: điểm mục tiêu trên validation",
+                x = "SMA ngắn", y = "SMA dài", fill = "Objective") +
+  ggplot2::theme_minimal()
+print(p_mom)
+save_plot(p_mom, "fig_val_objective_momentum.png", height = 5)
+
+p_mr <- ggplot2::ggplot(mr_val, ggplot2::aes(factor(n), factor(k), fill = objective)) +
+  ggplot2::geom_tile(color = "white") +
+  ggplot2::geom_tile(data = subset(mr_val, chosen), fill = NA, color = "red", linewidth = 1.4) +
+  ggplot2::geom_text(ggplot2::aes(label = ifelse(is.finite(objective),
+                                                 sprintf("%.2f", objective), "NA"))) +
+  ggplot2::scale_fill_gradient2(low = "firebrick", mid = "white", high = "steelblue",
+                                midpoint = 0, na.value = "grey85") +
+  ggplot2::labs(title = "Mean Reversion: điểm mục tiêu trên validation",
+                x = "n (cửa sổ)", y = "k (ngưỡng)", fill = "Objective") +
+  ggplot2::theme_minimal()
+print(p_mr)
+save_plot(p_mr, "fig_val_objective_mean_reversion.png", height = 5)
+
+# 2. Sharpe net so với turnover năm hóa của mọi cấu hình.
+trade_off <- dplyr::bind_rows(
+  transform(mom_val[, c("Sharpe", "turnover_annual", "chosen", "baseline")], strategy = "Momentum"),
+  transform(mr_val[,  c("Sharpe", "turnover_annual", "chosen", "baseline")], strategy = "Mean Reversion")
+)
+p_to <- ggplot2::ggplot(trade_off, ggplot2::aes(turnover_annual, Sharpe, color = strategy)) +
+  ggplot2::geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  ggplot2::geom_point(size = 2.5, alpha = 0.8, na.rm = TRUE) +
+  ggplot2::geom_point(data = subset(trade_off, baseline), shape = 4, size = 5, stroke = 1.2,
+                      show.legend = FALSE, na.rm = TRUE) +
+  ggplot2::geom_point(data = subset(trade_off, chosen), shape = 1, size = 6, stroke = 1.2,
+                      color = "red", show.legend = FALSE, na.rm = TRUE) +
+  ggplot2::labs(title = "Đánh đổi Sharpe net và turnover (validation)",
+                subtitle = "Dấu x: cấu hình cơ sở; vòng đỏ: cấu hình được chọn",
+                x = "Turnover năm hóa", y = "Sharpe net", color = "Chiến lược") +
+  ggplot2::theme_minimal()
+print(p_to)
+save_plot(p_to, "fig_val_sharpe_turnover.png", height = 5)
+
+# 3. Đường vốn validation: được chọn vs cơ sở.
+nav_curve <- function(run, label, strategy) {
+  s <- run$res$summary
+  data.frame(date = c(dates[split_idx$val_start - 1L], s$date),
+             nav = c(cfg$W0, s$nav), version = label, strategy = strategy)
+}
+nav_df <- rbind(
+  nav_curve(mom_out$runs[[mom_best]], "Được chọn", "Momentum"),
+  nav_curve(mom_out$runs[[which(mom_val$baseline)]], "Cơ sở", "Momentum"),
+  nav_curve(mr_out$runs[[mr_best]], "Được chọn", "Mean Reversion"),
+  nav_curve(mr_out$runs[[which(mr_val$baseline)]], "Cơ sở", "Mean Reversion")
+)
+p_nav <- ggplot2::ggplot(nav_df, ggplot2::aes(date, nav, color = version, linetype = version)) +
+  ggplot2::geom_line(linewidth = 0.8) +
+  ggplot2::geom_hline(yintercept = cfg$W0, linetype = "dotted", color = "grey50") +
+  ggplot2::facet_wrap(~ strategy, ncol = 1, scales = "free_y") +
+  ggplot2::labs(title = "Đường validation (gồm vốn ban đầu 10.000 USD)",
+                x = "Ngày", y = "NAV (USD)", color = "Cấu hình", linetype = "Cấu hình") +
+  ggplot2::theme_minimal()
+print(p_nav)
+save_plot(p_nav, "fig_val_nav.png", height = 7)
+```
+### Nhận xét đánh giá (validation)
+
+**Momentum: chọn SMA 30/60 với J = 120.**
+
+- *Điểm mục tiêu theo J:* so sánh từng cặp (SMA ngắn, SMA dài), J = 120 cao hơn J = 60 ở cả sáu cặp. Kết quả nhất quán nên ít có khả năng chỉ là nhiễu.
+- *Vùng lân cận:* các ô quanh cấu hình được chọn cũng tốt, tức điểm tốt lan rộng chứ không tập trung vào một ô.
+- *Đường validation:* cấu hình được chọn thấp hơn cơ sở từ khoảng giữa 2024 đến đầu 2025, vì J = 120 vào lệnh chậm hơn. Lợi thế xuất hiện từ khoảng tháng 3 đến tháng 5/2025: khi giá giảm, cấu hình được chọn rút về tiền mặt, còn cấu hình cơ sở tiếp tục chịu sụt giảm. Sau đó đường được chọn tăng lại sớm hơn và kết thúc quanh 17.700 USD, so với khoảng 15.200 USD của cơ sở. Như vậy, lợi thế chủ yếu đến từ **một đợt giảm** trong năm 2025.
+
+**Mean Reversion: chọn n = 20, k = 2,5.** Đây là cấu hình có điểm cao nhất, nhưng cũng cần thận trọng nhất:
+
+- *Điểm cao nhưng cô lập:* ô bên trái (n = 10) đạt 0,91 còn ô bên phải (n = 30) chỉ 0,37. Các ô lân cận không đồng đều nên có khả năng là nhiễu.
+- *Ít giao dịch:* k = 2,5 chỉ mua khi giá giảm rất sâu nên ít lệnh. Vì vậy đường validation có những đoạn dài đi ngang ở tiền mặt, xen vài lần tăng đột ngột. `target_changes` = 38 tương ứng **tối đa** 19 vòng giao dịch: đây là cận trên, vì `target_changes` còn đếm lúc trọng số đổi từ 1/2 lên 1 hoặc ngược lại. Số lần vào lệnh thực tế là cột `entries` trong bảng lưới, và ước tính nằm trong khoảng 10–19. Dù là con số nào, đây vẫn là mẫu nhỏ.
+- *Lợi thế tập trung vào một giai đoạn:* phần khác biệt nằm quanh tháng 4/2025. Cấu hình cơ sở (k = 2) vào lệnh sớm hơn trong đợt giảm đầu 2025 nên chịu sụt giảm sâu, còn k = 2,5 vào muộn hơn và hưởng trọn đoạn hồi phục.
+
+**Đánh đổi Sharpe net và turnover:** với Mean Reversion, cấu hình được chọn vừa có Sharpe cao hơn vừa giao dịch ít hơn cấu hình cơ sở.
+
+**Tiêu chí chọn và kiểm định nhiều lần.** Phần phạt $\lambda \cdot \overline{TO}$ chỉ khoảng 0,005–0,013 (xem dòng in ra ở trên), nên cấu hình được chọn về cơ bản là cấu hình có Sharpe net cao nhất. Lưới có 21 cấu hình trên khoảng 2 năm validation. Sai số chuẩn xấp xỉ của Sharpe (cột `Sharpe_se`) vào khoảng 0,7–1,3, nên chênh lệch Sharpe giữa các cấu hình hàng đầu (ví dụ 2,10 so với 1,46) nằm trong vùng nhiễu thống kê. Khi chọn cấu hình tốt nhất trong nhiều lần thử, Sharpe validation của nó bị thổi phồng (winner's curse). Để hiệu chỉnh, cần dùng deflated Sharpe ratio (Bailey và López de Prado, 2014); bài này chưa tính, nên chỉ xem Sharpe validation của cấu hình được chọn như cận trên lạc quan.
+
+```{r bt-lock}
+# Khóa quy tắc trước khi mở test (không sửa sau bước này).
+locked <- list(
+  momentum = list(short = mom_val$short[mom_best], long = mom_val$long[mom_best],
+                  J = mom_val$J[mom_best]),
+  mean_reversion = list(n = mr_val$n[mr_best], k = mr_val$k[mr_best]),
+  fee_bps = cfg$fee_bps, slip_bps = cfg$slip_bps, lambda = cfg$lambda,
+  selection = "Sharpe net - lambda * mean gross turnover, chọn trên validation"
+)
+str(locked)
+
+# Tính lại target cho toàn bộ giai đoạn với bộ tham số đã khóa (tín hiệu nhân quả);
+# chưa chạy backtest trên test 2026.
+asset_data_mom_locked <- make_asset_data(
+  base_bt, do.call(momentum_targets_grid, c(list(px = prices), locked$momentum)))
+asset_data_mr_locked <- make_asset_data(
+  base_bt, do.call(mr_targets_grid, c(list(px = prices), locked$mean_reversion)))
+```
+
+## E.7 Mở test 2026 một lần và so sánh benchmark
+
+Từ đây **không chỉnh tham số, tín hiệu hay chi phí** dựa trên kết quả test. Test 2026 được chạy một lần cho:
+
+- hai chiến lược với cấu hình **được khóa** (`asset_data_*_locked`);
+- hai chiến lược với cấu hình **cơ sở** (`asset_data_mom`, `asset_data_mr` từ E.2), chỉ để đối chiếu, không dùng để chọn lại
+- **benchmark** mua và giữ ba mã, chia đều, bắt đầu từ tiền mặt tại cùng open đầu test, chịu cùng phí và slippage ban đầu, không tái cân bằng và không thanh lý cuối kỳ.
+
+Phiên test đầu tiên dùng tín hiệu của phiên cuối validation và khớp ở open đầu test.
+
+```{r bt-test}
+# Benchmark mua và giữ: mua 1/J mỗi mã ở open đầu đoạn (sau chi phí), rồi giữ nguyên số cổ phiếu
+buy_hold_portfolio <- function(asset_data, start, end,
+                               fee_bps = cfg$fee_bps, slip_bps = cfg$slip_bps,
+                               W0 = cfg$W0) {
+  assets <- names(asset_data)
+  dts <- asset_data[[1]]$date
+  J <- length(assets)
+  mat <- function(col) sapply(asset_data, function(d) as.numeric(d[[col]]))
+  OPEN <- mat("open"); CLOSE <- mat("price")
+  f <- fee_bps / 10000; s <- slip_bps / 10000; a <- f + s
+
+  O0 <- OPEN[start, ]
+  V_plus <- W0 / (1 + a)
+  h <- (V_plus / J) / O0
+  cash <- W0 - sum(h * O0 * (1 + s)) - f * sum(h * O0)
+
+  idx <- seq.int(start, end)
+  nav <- cash + as.numeric(CLOSE[idx, , drop = FALSE] %*% h)
+  nav_prev <- c(W0, nav[-length(nav)])
+  first <- seq_along(idx) == 1L
+  list(
+    summary = data.frame(
+      date = dts[idx], target_total = 1, nav_prev = nav_prev, nav = nav,
+      turnover = ifelse(first, V_plus / W0, 0),
+      n_orders = ifelse(first, J, 0L),
+      cost = ifelse(first, a * V_plus, 0),
+      net_return = nav / nav_prev - 1
+    ),
+    detail = data.frame(date = rep(dts[idx], each = J),
+                        asset = rep(assets, times = length(idx)), target = 1 / J)
+  )
+}
+
+specs <- list(
+  "Momentum (khóa)"        = asset_data_mom_locked,
+  "Momentum (cơ sở)"       = asset_data_mom,
+  "Mean Reversion (khóa)"  = asset_data_mr_locked,
+  "Mean Reversion (cơ sở)" = asset_data_mr
+)
+run_test <- function(ad, fee = cfg$fee_bps, slip = cfg$slip_bps) {
+  backtest_portfolio(ad, start = split_idx$test_start, end = split_idx$test_end,
+                     fee_bps = fee, slip_bps = slip)
+}
+
+test_net   <- lapply(specs, run_test)
+test_gross <- lapply(specs, run_test, fee = 0, slip = 0)
+test_bh    <- buy_hold_portfolio(asset_data_mom, split_idx$test_start, split_idx$test_end)
+
+# Sổ kế toán của lần chạy test (không đọc hiệu quả trước khi kiểm tra).
+for (res in c(test_net, test_gross)) audit_engine(res)
+
+perf_row <- function(label, version, res) {
+  cbind(strategy = label, version = version, performance_portfolio(res))
+}
+test_report <- do.call(rbind, c(
+  lapply(names(test_net),   function(nm) perf_row(nm, "Net", test_net[[nm]])),
+  lapply(names(test_gross), function(nm) perf_row(nm, "Gross replay", test_gross[[nm]])),
+  list(perf_row("Buy-and-hold 3 mã", "Net", test_bh))
+))
+cat("\n--- Hiệu quả trên test 2026 ---\n")
+show_table(test_report[, c("strategy", "version", "total_return", "CAGR", "volatility",
+                           "Sharpe", "Sharpe_se", "MDD", "turnover_annual", "orders",
+                           "entries", "exposure")])
+
+# So sánh cuối kỳ với benchmark (chênh lệch total return, không cộng lợi nhuận ngày).
+# cost_paid_pct_W0: chi phí thực trả trong bản net (sum(cost)/W0), lấy từ nhật ký bản net.
+# gross_minus_net: chênh lệch total return giữa gross replay và net. Gross replay là
+# lần chạy riêng ở chi phí 0 (định cỡ và số lệnh có thể khác), nên con số này
+# không đúng bằng "phần chi phí lấy đi".
+bh_total <- performance_portfolio(test_bh)$total_return
+perf_net   <- lapply(test_net, performance_portfolio)
+perf_gross <- lapply(test_gross, performance_portfolio)
+active_table <- data.frame(
+  strategy = names(test_net),
+  total_return_net = vapply(perf_net, `[[`, numeric(1), "total_return"),
+  total_return_gross_replay = vapply(perf_gross, `[[`, numeric(1), "total_return"),
+  gross_minus_net = vapply(perf_gross, `[[`, numeric(1), "total_return") -
+    vapply(perf_net, `[[`, numeric(1), "total_return"),
+  cost_paid_pct_W0 = vapply(perf_net, `[[`, numeric(1), "total_cost_cash") / cfg$W0,
+  vs_buy_hold = vapply(perf_net, `[[`, numeric(1), "total_return") - bh_total,
+  exposure = vapply(perf_net, `[[`, numeric(1), "exposure"),
+  row.names = NULL
+)
+show_table(active_table)
+
+# Validation so với test cho cấu hình khóa: Sharpe và turnover có giữ được không?
+val_vs_test <- data.frame(
+  strategy = c("Momentum (khóa)", "Mean Reversion (khóa)"),
+  Sharpe_validation = c(mom_val$Sharpe[mom_best], mr_val$Sharpe[mr_best]),
+  Sharpe_se_validation = c(mom_val$Sharpe_se[mom_best], mr_val$Sharpe_se[mr_best]),
+  Sharpe_test = c(perf_net[["Momentum (khóa)"]]$Sharpe, perf_net[["Mean Reversion (khóa)"]]$Sharpe),
+  turnover_annual_validation = c(mom_val$turnover_annual[mom_best], mr_val$turnover_annual[mr_best]),
+  turnover_annual_test = c(perf_net[["Momentum (khóa)"]]$turnover_annual,
+                           perf_net[["Mean Reversion (khóa)"]]$turnover_annual)
+)
+show_table(val_vs_test)
+write.csv(active_table, "test_vs_benchmark.csv", row.names = FALSE)
+write.csv(val_vs_test, "validation_vs_test_locked.csv", row.names = FALSE)
+write.csv(test_report, "test_performance.csv", row.names = FALSE)
+write.csv(test_net[["Momentum (khóa)"]]$summary, "test_log_momentum_locked.csv", row.names = FALSE)
+write.csv(test_net[["Mean Reversion (khóa)"]]$summary, "test_log_mean_reversion_locked.csv", row.names = FALSE)
+```
+
+```{r bt-test-plots, fig.height=8}
+nav_curve_test <- function(res, label) {
+  s <- res$summary
+  data.frame(date = c(dates[split_idx$test_start - 1L], s$date),
+             nav = c(cfg$W0, s$nav), label = label)
+}
+curves <- rbind(
+  do.call(rbind, lapply(names(test_net), function(nm) nav_curve_test(test_net[[nm]], nm))),
+  nav_curve_test(test_bh, "Buy-and-hold 3 mã")
+)
+curves$dd <- ave(curves$nav, curves$label, FUN = function(x) x / cummax(x) - 1)
+
+p_test_nav <- ggplot2::ggplot(curves, ggplot2::aes(date, nav, color = label)) +
+  ggplot2::geom_line(linewidth = 0.8) +
+  ggplot2::geom_hline(yintercept = cfg$W0, linetype = "dotted", color = "grey50") +
+  ggplot2::labs(title = "Test 2026: đường vốn (gồm vốn ban đầu)", x = "Ngày",
+                y = "NAV (USD)", color = "Chiến lược") +
+  ggplot2::theme_minimal()
+print(p_test_nav)
+save_plot(p_test_nav, "fig_test_nav.png")
+
+p_test_dd <- ggplot2::ggplot(curves, ggplot2::aes(date, dd, color = label)) +
+  ggplot2::geom_line(linewidth = 0.8) +
+  ggplot2::labs(title = "Test 2026: drawdown (gồm vốn ban đầu)", x = "Ngày",
+                y = "Drawdown", color = "Chiến lược") +
+  ggplot2::theme_minimal()
+print(p_test_dd)
+save_plot(p_test_dd, "fig_test_drawdown.png")
+```
+
+### Nhận xét đánh giá (test 2026)
+
+**Kết quả.**
+
+- Nhìn chung thị trường bất lợi trong giai đoạn này: benchmark mua và giữ ba mã lỗ 8,2%, MDD −22,1%.
+- Chỉ Mean Reversion (khóa) có lợi nhuận dương sau chi phí: total return bản net là 2,79% (0,027921), bản gross replay là 4,89% (0,048854). Chênh lệch 2,09 điểm phần trăm là **chênh lệch giữa gross replay và net**, không phải đúng phần chi phí lấy đi: gross replay là một lần chạy riêng ở chi phí 0, nên định cỡ vị thế và số lệnh có thể khác bản net. Chi phí thực trả trong bản net là cột `cost_paid_pct_W0` (`sum(cost)/W0`).
+- Momentum (khóa) là cấu hình tệ nhất, kém cả benchmark.
+
+**Khóa tham số có hiệu quả không?**
+
+- *Momentum:* cấu hình được chọn (30/60, J = 120) tụt từ vị trí tốt nhất ở validation xuống tệ nhất ở test, và còn tệ hơn cấu hình cơ sở, vì lợi thế ở validation chủ yếu đến từ việc tránh đợt giảm năm 2025. Turnover năm hóa cũng tăng từ khoảng 20 ở validation lên khoảng 33 ở test (bảng `val_vs_test`). Như vậy, lợi thế "giao dịch ít" không giữ được ngoài mẫu. Cả Sharpe lẫn turnover đều xấu đi, nên đây là bằng chứng mạnh cho quá khớp.
+- *Mean Reversion:* Sharpe giảm mạnh từ 2,10 ở validation xuống 0,30 ở test, đúng như cảnh báo về đỉnh cô lập ở validation. Mức giảm này cũng nằm trong khoảng sai số chuẩn của Sharpe validation. Cấu hình khóa vẫn hơn cấu hình cơ sở và hơn benchmark. Tuy vậy, phần vượt benchmark chủ yếu là **lợi thế phòng thủ**: chiến lược nằm tiền mặt phần lớn thời gian (cột `exposure`) đúng lúc thị trường giảm, cộng với may mắn về thời điểm cuối kỳ. Đây không phải bằng chứng về khả năng sinh lời: lợi nhuận tuyệt đối chỉ 2,79% và Sharpe 0,30.
+
+## E.8 Độ nhạy chi phí và giới hạn triển khai
+
+Lưới phí 0/10/25 bps và slippage 0/5/10 bps được đặt trước. Tất cả kịch bản được báo cáo như phép chẩn đoán trên test; **không dùng để tối ưu lại chiến lược**.
+
+```{r bt-cost}
+cost_grid <- expand.grid(fee_bps = c(0, 10, 25), slip_bps = c(0, 5, 10))
+
+stress <- do.call(rbind, lapply(names(specs), function(nm) {
+  do.call(rbind, lapply(seq_len(nrow(cost_grid)), function(j) {
+    z <- run_test(specs[[nm]], cost_grid$fee_bps[j], cost_grid$slip_bps[j])
+    cbind(strategy = nm, cost_grid[j, ], performance_portfolio(z))
+  }))
+}))
+stress$cost_total <- stress$fee_bps + stress$slip_bps
+cat("\n--- Độ nhạy chi phí trên test 2026 ---\n")
+show_table(stress[, c("strategy", "fee_bps", "slip_bps", "CAGR", "Sharpe", "MDD", "turnover_annual")])
+write.csv(stress, "test_cost_stress.csv", row.names = FALSE)
+
+p_cost <- ggplot2::ggplot(stress, ggplot2::aes(cost_total, CAGR, color = strategy)) +
+  ggplot2::geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  ggplot2::geom_point(size = 2.5, alpha = 0.8) +
+  ggplot2::labs(title = "Độ nhạy chi phí: quy tắc đã khóa và cơ sở",
+                x = "Tổng chi phí một chiều (phí + slippage, bps)",
+                y = "CAGR net", color = "Chiến lược") +
+  ggplot2::theme_minimal()
+print(p_cost)
+save_plot(p_cost, "fig_test_cost_sensitivity.png")
+
+# Chi phí hòa vốn: c* ≈ lợi nhuận gộp trung bình / turnover trung bình.
+breakeven <- do.call(rbind, lapply(names(test_gross), function(nm) {
+  s <- test_gross[[nm]]$summary
+  g <- mean(s$net_return); to <- mean(s$turnover)
+  data.frame(strategy = nm,
+             mean_gross_return = g,
+             mean_turnover = to,
+             # Tử số <= 0: không có mức chi phí không âm nào giúp hòa vốn -> NA.
+             break_even_bps = if (to > 0 && g > 0) 10000 * g / to else NA_real_)
+}))
+show_table(breakeven)
+write.csv(breakeven, "test_break_even.csv", row.names = FALSE)
+```
+
+**Nhận xét.** Đọc từ đồ thị độ nhạy chi phí, mức chi phí một chiều hòa vốn xấp xỉ: Mean Reversion (khóa) khoảng 35 bps, Mean Reversion (cơ sở) khoảng 7 bps, Momentum (cơ sở) khoảng 3–4 bps. Momentum (khóa) có lợi nhuận gộp âm trên test nên không có mức hòa vốn. Số chính xác theo công thức $c^* \approx \bar r^{gross}/\overline{TO}$ nằm trong bảng `breakeven`. Chỉ Mean Reversion (khóa) còn biên an toàn rõ so với giả định 15 bps (10 phí + 5 slippage). Ba cấu hình còn lại đã lỗ ngay ở mức chi phí cơ sở hoặc thấp hơn.
+
+## E.9 Kết luận
+
+1. **Tín hiệu nào có tại thời điểm tạo lệnh?** Mọi chỉ báo (SMA, M60, z-score, trạng thái holding) chỉ dùng giá đến close ngày $t$, và lệnh khớp ở open $t+1$. Điều này được kiểm tra ở hai tầng: engine (kiểm thử 1 và 6) và tín hiệu (kiểm thử 7, đổi giá sau ngày cắt không làm đổi target trước đó).
+2. **Khác benchmark thế nào?** Trên test 2026, benchmark mua và giữ lỗ 8,2% (MDD −22,1%). Mean Reversion (khóa) lãi 2,79% sau chi phí, Momentum (khóa) kém cả benchmark. Phần hơn benchmark của Mean Reversion đến chủ yếu từ việc nằm tiền mặt khi thị trường giảm, không phải từ lợi nhuận khi có vị thế.
+3. **Có phụ thuộc cấu hình hay giai đoạn không?** Có, và rõ rệt. Cả hai cấu hình được chọn đều lấy lợi thế validation từ một đợt biến động năm 2025. Momentum (khóa) đảo từ tốt nhất thành tệ nhất, turnover tăng từ khoảng 20 lên khoảng 33. Sharpe Mean Reversion (khóa) giảm từ 2,10 xuống 0,30, và cấu hình này nằm ở một đỉnh cô lập trên lưới.
+4. **Đã kiểm soát bias nào?** Đã kiểm soát look-ahead (next-open, kiểm thử nhân quả ở hai tầng) và data snooping trong chọn tham số (lưới và tiêu chí khai báo trước, báo cáo đủ 21 cấu hình, khóa quy tắc rồi mới mở test một lần). Holdout được chuyển sang 2026 vì 2025 đã xem ở Phần A–D. Chi phí được tính cả phí lẫn slippage, kèm lưới độ nhạy. Dữ liệu được cố định bằng ảnh chụp RDS kèm ngày truy vấn.
+5. **Còn thiếu bằng chứng gì?** Test dưới một năm và chỉ ba mã ngân hàng còn tồn tại (thiên lệch sống sót). Sharpe có sai số chuẩn cỡ 0,7–1,3 và chưa hiệu chỉnh kiểm định nhiều lần (deflated Sharpe). Chưa có walk-forward, chưa chia theo chế độ thị trường, chưa có mô hình impact hay capacity. Validation không hoàn toàn sạch vì 2025 đã được xem. Kết quả hiện tại chỉ là bằng chứng mô tả, **chưa đủ** để kết luận chiến lược nào sinh lời bền vững.

@@ -1,0 +1,912 @@
+---
+title: "Mini-project: Momentum and Mean Reversion"
+author: "24280043 - Phan Thủy Tiên; 24280116 - Vũ Thị Thúy Vy"
+date: "2026-11-23"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    df_print: paged
+---
+
+# Giới thiệu
+
+Báo cáo phân tích ba cổ phiếu JPM, BAC và GS bằng dữ liệu Adjusted từ Yahoo Finance từ 01/01/2023 đến 20/11/2026. Các phân tích mô tả và đề xuất phân bổ ở Phần A–D tập trung vào năm 2025. Vì năm 2025 đã được quan sát trong các phần này, Phần E sử dụng 2024–2025 làm validation và dành năm 2026 làm holdout mới.
+
+Hai phương án phân bổ vốn Momentum và Mean Reversion được trình bày độc lập, mỗi phương án có ngân sách giả định 10.000 USD. Trong backtest, mỗi chiến lược là một danh mục gồm JPM, BAC và GS dùng chung một NAV 10.000 USD; không cấp 10.000 USD riêng cho từng cổ phiếu. Phân bổ tại ngày cuối năm 2025 vẫn là đề xuất tại một thời điểm, không phải kết quả backtest lịch sử.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.width = 10,
+  fig.height = 6,
+  out.width = "100%"
+)
+```
+
+# Mã nguồn và kết quả phân tích
+
+Chunk tiếp theo chạy toàn bộ pipeline: truy vấn và kiểm tra dữ liệu, tính lợi nhuận, phân tích Momentum, xây dựng trạng thái Mean Reversion, đề xuất phân bổ vốn và kiểm tra tổng tỷ trọng.
+
+# Phần A
+```{r full-pipeline, results='hold'}
+# 24280043 - Phan Thủy Tiên
+# 24280116 - Vũ Thị Thúy Vy
+
+# Import libraries ----
+packages <- c("quantmod", "tidyverse", "zoo", "knitr", "TTR", "purrr", "ggplot2", "scales")
+
+missing_packages <- packages[
+  !packages %in% rownames(installed.packages())
+]
+if (length(missing_packages) > 0) install.packages(missing_packages)
+
+library(tidyverse)
+library(quantmod)
+library(TTR)
+library(dplyr)
+library(purrr)
+library(tibble)
+library(ggplot2)
+
+# Momentum theo đề bài: M60_t = P_t / P_(t-60) - 1
+J <- 60L
+
+# Technical indicator settings
+ma_window <- 50L
+ema_fast <- 12L
+ema_slow <- 26L
+macd_signal_window <- 9L
+rsi_window <- 14L
+rsi_lower <- 30
+rsi_upper <- 70
+
+# Volatility scaling settings
+vol_window <- 20L
+annual_periods <- 252
+target_vol <- 0.10
+weight_cap <- 1
+
+
+# A - Truy vấn và kiểm tra dữ liệu ----
+symbols <- c("JPM", "BAC", "GS")
+start_date <- "2023-01-01"
+end_date <- "2026-11-20"
+analysis_start <- as.Date("2025-01-01")
+analysis_end <- as.Date("2025-12-31")
+
+# A.1 Download data from Yahoo Finance ---- 
+fetch_adjusted_prices <- function(symbols, from, to = Sys.Date()) {
+  symbols <- unique(as.character(symbols))
+  purrr::map_dfr(symbols, function(symbol) {
+    x <- quantmod::getSymbols(
+      Symbols = symbol, src = "yahoo",
+      # Yahoo Finance treats `to` as exclusive; add one day to include the requested end date.
+      from = as.Date(from), to = as.Date(to) + 1,
+      auto.assign = FALSE, warnings = FALSE
+    )
+    # Open điều chỉnh nhất quán với Adjusted close: open_adj = Open * Adjusted / Close.
+    # Không ghép raw open với adjusted close (cần cho khớp lệnh next-open ở Phần E).
+    adj_factor <- as.numeric(quantmod::Ad(x)) / as.numeric(quantmod::Cl(x))
+    tibble::tibble(
+      date = as.Date(zoo::index(x)),
+      asset = symbol,
+      open = as.numeric(quantmod::Op(x)) * adj_factor, # mới
+      price = as.numeric(quantmod::Ad(x)),
+      volume = as.numeric(quantmod::Vo(x))   # mới: raw volume, dùng ước lượng ADV nếu cần
+    )
+  }) |>
+    dplyr::arrange(asset, date)
+}
+
+# A.3 Validate data ----
+audit_prices <- function(data) {
+  data |>
+    dplyr::group_by(asset) |>
+    dplyr::summarise(
+      n_rows = dplyr::n(),
+      n_missing_date = sum(is.na(date)),
+      n_missing_price = sum(is.na(price)),
+      n_nonpositive_price = sum(price <= 0, na.rm = TRUE),
+      n_nonfinite_price = sum(!is.finite(price) & !is.na(price)),
+      n_missing_open = sum(is.na(open)), # mới
+      n_nonpositive_open = sum(open <= 0, na.rm = TRUE), # mới
+      n_duplicate_dates = sum(duplicated(date)),
+      first_date = if (all(is.na(date))) as.Date(NA) else min(date, na.rm = TRUE),
+      last_date = if (all(is.na(date))) as.Date(NA) else max(date, na.rm = TRUE),
+      .groups = "drop"
+    )
+}
+
+clean_prices <- function(data) {
+  required_columns <- c("date", "asset", "open", "price") # thêm "open"
+  if (!all(required_columns %in% names(data))) {
+    stop("Input data must contain: date, asset, open, price.")
+  }
+
+  data <- data |>
+    dplyr::mutate(
+      date = as.Date(date),
+      asset = as.character(asset),
+      open = as.numeric(open), # mới
+      price = as.numeric(price) 
+    )
+
+  invalid_rows <- sum(
+    is.na(data$date) | is.na(data$asset) | data$asset == "" |
+      !is.finite(data$price) | data$price <= 0 |
+      !is.finite(data$open) | data$open <= 0 # Điều kiện open tương tự price
+  )
+  duplicate_rows <- sum(duplicated(data[c("asset", "date")]))
+
+  if (invalid_rows > 0) warning(invalid_rows, " invalid rows will be removed.")
+  if (duplicate_rows > 0) {
+    warning(duplicate_rows, " duplicate asset-date rows found; keeping the first row.")
+  }
+
+  data |>
+    dplyr::filter(
+      !is.na(date), !is.na(asset), asset != "",
+      is.finite(price), price > 0,
+      is.finite(open), open > 0 # Điều kiện open tương tự price
+    ) |>
+    dplyr::arrange(asset, date) |>
+    dplyr::distinct(asset, date, .keep_all = TRUE)
+}
+
+validate_prices <- function(data) {
+  stopifnot(all(c("date", "asset", "open", "price") %in% names(data))) # thêm open
+  if (anyNA(data$date) || anyNA(data$asset) || any(data$asset == "")) {
+    stop("Missing or invalid date/asset.")
+  }
+  if (!is.numeric(data$price) || any(!is.finite(data$price)) || any(data$price <= 0)) {
+    stop("Prices must be finite positive numbers.")
+  }
+  if (!"open" %in% names(data) || !is.numeric(data$open) ||
+      any(!is.finite(data$open)) || any(data$open <= 0)) {
+    stop("Open must exist and be finite positive numbers (needed for next-open backtest).")
+  }
+  if (any(duplicated(data[c("asset", "date")]))) {
+    stop("Duplicate asset-date pairs remain after cleaning.")
+  }
+  data |> dplyr::arrange(asset, date)
+}
+
+# A.4 Calculate Returns: Simple returns, log returns ----
+add_returns <- function(data) {
+  data |>
+    validate_prices() |>
+    dplyr::group_by(asset) |>
+    dplyr::mutate(
+      log_price = log(price),
+      simple_return = price / dplyr::lag(price) - 1,
+      log_return = log(price) - dplyr::lag(log(price)),
+      wealth_index = exp(cumsum(dplyr::coalesce(log_return, 0)))
+    ) |>
+    dplyr::ungroup()
+}
+
+check_window <- function(x, minimum = 1L) {
+  if (length(x) != 1L || is.na(x) || x != as.integer(x) || x < minimum) {
+    stop("Window parameters must be a single integer >= ", minimum, ".")
+  }
+  as.integer(x)
+}
+
+# Assigned data to prices_raw (raw data - dont touch)
+# price is prices_raw after validating
+prices_raw <- fetch_adjusted_prices(
+  symbols = symbols, from = start_date, to = end_date
+)
+
+cat("\n--- Raw price audit ---\n")
+print(audit_prices(prices_raw))
+
+prices <- prices_raw |>
+  clean_prices() |>
+  validate_prices()
+
+# Filter date in 2025
+prices_2025 <- prices |>
+  dplyr::filter(
+    date >= as.Date("2025-01-01"),
+    date <= as.Date("2025-12-31")
+  )
+
+# Find the first trading session for all 3
+common_dates <- prices_2025 |>
+  dplyr::group_by(date) |>
+  dplyr::summarise(
+    n_assets = dplyr::n_distinct(asset),
+    .groups = "drop"
+  ) |>
+  dplyr::filter(n_assets == length(symbols)) |>
+  dplyr::arrange(date)
+
+if (nrow(common_dates) == 0) {
+  stop("Not Found Trading Session in 2025")
+}
+
+first_common_date <- min(common_dates$date)
+last_common_date <- max(common_dates$date)
+
+cat("First common date:", as.character(first_common_date), "\n")
+cat("Last common date:", as.character(last_common_date), "\n")
+
+# Take first session date as an anchor
+base_prices <- prices_2025 |>
+  dplyr::filter(date == first_common_date) |>
+  dplyr::select(asset, base_price = price)
+
+normalized_prices <- prices_2025 |>
+  dplyr::inner_join(base_prices, by = "asset") |>
+  dplyr::mutate(
+    normalized_price = 100 * price / base_price
+  )
+
+# A. 5 Plot 3 nornalised lines in 2025
+plot_normalized <- normalized_prices |>
+  ggplot2::ggplot(
+    ggplot2::aes(
+      x = date,
+      y = normalized_price,
+      color = asset
+    )
+  ) +
+  ggplot2::geom_line(linewidth = 0.8) +
+  ggplot2::geom_hline(
+    yintercept = 100,
+    linetype = "dashed",
+    color = "grey50"
+  ) +
+  ggplot2::labs(
+    title = "Adjusted prices in 2025",
+    subtitle = paste(
+      "100 as the first trading session:",
+      first_common_date
+    ),
+    x = "Date",
+    y = "Price",
+    color = "Stock"
+  ) +
+  ggplot2::theme_minimal()
+
+print(plot_normalized)
+
+# Comparision between the first and last sessions in 2025
+performance_2025 <- normalized_prices |>
+  dplyr::filter(
+    date %in% c(first_common_date, last_common_date)
+  ) |>
+  dplyr::select(date, asset, normalized_price) |>
+  dplyr::arrange(asset, date) |>
+  dplyr::group_by(asset) |>
+  dplyr::summarise(
+    first_index = dplyr::first(normalized_price),
+    last_index = dplyr::last(normalized_price),
+    total_return = (last_index / first_index - 1) * 100,
+    .groups = "drop"
+  ) |>
+  dplyr::arrange(dplyr::desc(total_return))
+
+cat("\n--- Stock performance in 2025 ---\n")
+print(performance_2025)
+
+strongest_stock <- performance_2025 |>
+  dplyr::slice_max(total_return, n = 1, with_ties = TRUE)
+
+cat("\nStrongest Stock\n")
+print(strongest_stock)
+
+# Standard deviation in 2025
+daily_returns_2025 <- prices |>
+  dplyr::arrange(asset, date) |>
+  dplyr::group_by(asset) |>
+  dplyr::mutate(
+    daily_return = price / dplyr::lag(price) - 1
+  ) |>
+  dplyr::ungroup() |>
+  dplyr::filter(
+    date >= as.Date("2025-01-01"),
+    date <= as.Date("2025-12-31"),
+    is.finite(daily_return)
+  )
+
+volatility_2025 <- daily_returns_2025 |>
+  dplyr::group_by(asset) |>
+  dplyr::summarise(
+    n_observations = sum(!is.na(daily_return)),
+    mean_daily_return = mean(daily_return, na.rm = TRUE),
+    sd_daily_return = sd(daily_return, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  dplyr::arrange(dplyr::desc(sd_daily_return))
+
+cat("\n--- Standard deviation in 2025 ---\n")
+print(volatility_2025)
+
+most_volatile_stock <- volatility_2025 |>
+  dplyr::slice_max(sd_daily_return, n = 1, with_ties = TRUE)
+
+cat("\nMost volatile stock among the three in 2025:\n")
+print(most_volatile_stock)
+```
+# A. Answer question: ----
+Trong năm 2025, cổ phiếu GS tăng mạnh nhất, với mức tăng từ 100->157(57%), từ phiên giao dịch đầu tiên đến cuối cùng trong 2025. GS cũng có độ lệch chuẩn ngày cao nhất, lợi nhuận biến động mạnh hơn 2 cổ phiếu còn lại.
+
+# Phần B
+```{r}
+# B. Momentum ----
+# B.2 
+add_technical_indicators <- function(
+    data, sma_short_n = 20, sma_long_n = 60,
+    ma_n = 50, ema_fast_n = 12, ema_slow_n = 26,
+    macd_signal_n = 9, rsi_n = 14
+) {
+  sma_short_n <- check_window(sma_short_n, 2L)
+  sma_long_n <- check_window(sma_long_n, 2L)
+  ma_n <- check_window(ma_n, 2L)
+  ema_fast_n <- check_window(ema_fast_n, 2L)
+  ema_slow_n <- check_window(ema_slow_n, 2L)
+  macd_signal_n <- check_window(macd_signal_n, 2L)
+  rsi_n <- check_window(rsi_n, 2L)
+  
+  if (sma_short_n >= sma_long_n) stop("sma_short_n must be less than sma_long_n.")
+  if (ema_fast_n >= ema_slow_n) stop("ema_fast_n must be less than ema_slow_n.")
+  
+  data |>
+    dplyr::arrange(asset, date) |>
+    dplyr::group_by(asset) |>
+    dplyr::mutate(
+      SMA20 = zoo::rollapplyr(
+        price, width = sma_short_n, FUN = mean,
+        fill = NA_real_, partial = FALSE
+      ),
+      SMA60 = zoo::rollapplyr(
+        price, width = sma_long_n, FUN = mean,
+        fill = NA_real_, partial = FALSE
+      ),
+      ma = zoo::rollapplyr(
+        price, width = ma_n, FUN = mean,
+        fill = NA_real_, partial = FALSE
+      ),
+      ema_fast = as.numeric(TTR::EMA(price, n = ema_fast_n)),
+      ema_slow = as.numeric(TTR::EMA(price, n = ema_slow_n)),
+      macd = ema_fast - ema_slow,
+      macd_signal = as.numeric(TTR::EMA(macd, n = macd_signal_n)),
+      macd_histogram = macd - macd_signal,
+      rsi = as.numeric(TTR::RSI(price, n = rsi_n))
+    ) |>
+    dplyr::ungroup()
+}
+
+# B.1 Momentum
+add_momentum <- function(data, J = 60) {
+  J <- check_window(J)
+  data |>
+    dplyr::arrange(asset, date) |>
+    dplyr::group_by(asset) |>
+    dplyr::mutate(
+      momentum = price / dplyr::lag(price, J) - 1,
+      log_momentum = log(price) - log(dplyr::lag(price, J)),
+      momentum_status = dplyr::case_when(
+        !is.finite(momentum) ~ "Not enough data",
+        momentum > 0 ~ "Pos",
+        momentum < 0 ~ "Neg",
+        TRUE ~ "Mid"
+      ),
+      investment_signal = dplyr::case_when(
+        !is.finite(momentum) | !is.finite(SMA20) | !is.finite(SMA60) ~ NA_integer_,
+        SMA20 > SMA60 & momentum > 0 ~ 1L,
+        TRUE ~ 0L
+      ),
+      investment_status = dplyr::case_when(
+        is.na(investment_signal) ~ "Not enough data",
+        investment_signal == 1L ~ "Enough (Pos)",
+        TRUE ~ "Better dont act"
+      )
+    ) |>
+    dplyr::ungroup()
+}
+
+momentum_data <- prices |>
+  add_returns() |>
+  add_technical_indicators(
+    ma_n = 50,
+    sma_short_n = 20,
+    sma_long_n = 60,
+    ema_fast_n = 12,
+    ema_slow_n = 26,
+    macd_signal_n = 9,
+    rsi_n = 14
+  ) |>
+  add_momentum(J = 60)
+
+# B.2 Plot lines for SMA20 and SMA60 ----
+plot_data <- momentum_data |>
+  dplyr::filter(
+    date >= as.Date("2025-01-01"),
+    date <= as.Date("2025-12-31")
+  )
+
+plot_sma <- ggplot2::ggplot(
+  plot_data,
+  ggplot2::aes(x = date)
+) +
+  ggplot2::geom_line(
+    ggplot2::aes(y = price, color = "Adjusted Prices"),
+    linewidth = 0.6
+  ) +
+  ggplot2::geom_line(
+    ggplot2::aes(y = SMA20, color = "SMA20"),
+    linewidth = 0.7,
+    na.rm = TRUE
+  ) +
+  ggplot2::geom_line(
+    ggplot2::aes(y = SMA60, color = "SMA60"),
+    linewidth = 0.7,
+    na.rm = TRUE
+  ) +
+  ggplot2::facet_wrap(~ asset, scales = "free_y") +
+  ggplot2::labs(
+    title = "Adjusted prices, SMA20, SMA60 in 2025",
+    x = "Date",
+    y = "Price",
+    color = "Series"
+  ) +
+  ggplot2::theme_minimal()
+
+print(plot_sma)
+
+# B.3 Table: Price, SMA20, SMA60, M60 and Investment state ----
+latest_common_date <- momentum_data |>
+  dplyr::filter(
+    date >= as.Date("2025-01-01"),
+    date <= as.Date("2025-12-31")
+  ) |>
+  dplyr::group_by(date) |>
+  dplyr::summarise(
+    n_assets = dplyr::n_distinct(asset),
+    .groups = "drop"
+  ) |>
+  dplyr::filter(n_assets == length(symbols)) |>
+  dplyr::summarise(latest_date = max(date)) |>
+  dplyr::pull(latest_date)
+
+if (length(latest_common_date) == 0 ||
+    is.na(latest_common_date) ||
+    !is.finite(as.numeric(latest_common_date))) {
+  stop("Not found trading session.")
+}
+
+latest_table <- momentum_data |>
+  dplyr::filter(date == latest_common_date) |>
+  dplyr::select(
+    date,
+    asset,
+    price,
+    SMA20,
+    SMA60,
+    M60 = momentum,
+    momentum_status,
+    investment_signal,
+    investment_status
+  ) |>
+  dplyr::arrange(asset)
+
+cat("Latest date:",
+    as.character(latest_common_date), "\n")
+
+print(latest_table)
+
+# Ranking based on M60 ----
+momentum_ranking <- latest_table |>
+  dplyr::filter(is.finite(M60)) |>
+  dplyr::arrange(dplyr::desc(M60)) |>
+  dplyr::mutate(
+    rank_M60 = dplyr::min_rank(dplyr::desc(M60))
+  ) |>
+  dplyr::select(
+    rank_M60, asset, M60, momentum_status,
+    price, SMA20, SMA60, investment_status
+  )
+
+cat("\n--- Ranking ---\n")
+print(momentum_ranking)
+
+```
+# B. Answers: ----
+ 1. Hai điều kiện này đo lường hai khía cạnh khác nhau của xu hướng giá SMA20 > SMA60: giá trung bình trong 20 phiên gần đây cao hơn giá trung bình trong 60 phiên gần đây, cho thấy xu hướng ngắn hạn đang mạnh hơn xu hướng dài hạn. M_60 > 0: giá hiện tại (hoặc giá theo quy ước của chỉ báo) cao hơn giá 60 phiên trước, cho thấy cổ phiếu có lợi nhuận dương trong khoảng thời gian đo Momentum.
+
+ 2. Điều này cho thấy cổ phiếu vẫn tăng so với 60 phiên trước, nhưng xu hướng gần đây có dấu hiệu yếu đi. Đây có thể là dấu hiệu của một nhịp điều chỉnh hoặc sự chuyển đổi từ xu hướng tăng sang xu hướng giảm. Tuy nhiên, chỉ hai điều kiện này chưa đủ để khẳng định xu hướng giảm đã hình thành.
+
+3. Momentum thường dựa vào dữ liệu giá quá khứ, vì vậy có độ trễ khi xu hướng thay đổi.
+GD1 khi thị trường đang tăng -> Momentum dương và giá thường nằm trên các đường trung bình. Chiến lược có thể duy trì vị thế mua.
+GD2 khi xu hướng bắt đầu giảm -> Giá giảm nhưng Momentum vẫn có thể dương vì mức giá hiện tại vẫn cao hơn mức giá 60 phiên trước.
+GD3 Khi xu hướng giảm lớn -> Momentum có thể chuyển âm và SMA20 cắt xuống dưới SMA60. Tuy nhiên, đến lúc đó giá có thể đã giảm đáng kể.
+Các hạn chế chính của momentum là: độ trễ, tín hiệu sai khi đi ngang, bộ lọc bị trễ, lợi nhuận bị mất đi trước khi thoát vị thế, ...
+
+# Phần C
+```{r}
+# C. Mean Reversion ----
+# Dùng cùng schema dữ liệu với Momentum: date, asset, price.
+# SD20 dùng sd() của R, tức độ lệch chuẩn mẫu với mẫu số n - 1,
+# phù hợp công thức trong đề bài.
+roll_stat <- function(x, n, fun) {
+  out <- rep(NA_real_, length(x))
+
+  if (length(x) < n) return(out)
+
+  for (t in seq.int(n, length(x))) {
+    window <- x[(t - n + 1):t]
+
+    if (all(is.finite(window))) {
+      out[t] <- fun(window)
+    }
+  }
+
+  out
+}
+
+sma_vec <- function(x, n) roll_stat(x, n, mean)
+sd_vec <- function(x, n) roll_stat(x, n, sd)
+
+add_bollinger <- function(data, n = 20, k = 2) {
+  data |>
+    dplyr::arrange(asset, date) |>
+    dplyr::group_by(asset) |>
+    dplyr::mutate(
+      ma20 = sma_vec(price, n),
+      sd20 = sd_vec(price, n),
+
+      z_price = dplyr::if_else(
+        sd20 > 0,
+        (price - ma20) / sd20,
+        NA_real_
+      ),
+
+      bb_lower = ma20 - k * sd20,
+      bb_upper = ma20 + k * sd20
+    ) |>
+    ungroup()
+}
+
+bollinger_data <- prices |>
+  add_bollinger(n = 20, k = 2)
+```
+
+```{r}
+#Tạo tín hiệu mua, thoát và trạng thái nắm giữ
+add_reversion_signals <- function(data) {
+  data |>
+    dplyr::arrange(asset, date) |>
+    dplyr::group_by(asset) |>
+    dplyr::mutate(
+      signal_buy = FALSE,
+      signal_exit = FALSE,
+      holding = 0L
+    ) |>
+    group_modify(function(.x, .y) {
+
+      state <- 0L
+
+      for (i in seq_len(nrow(.x))) {
+        z <- .x$z_price[i]
+
+        if (!is.na(z)) {
+
+          if (state == 0L && z < -2) {
+            .x$signal_buy[i] <- TRUE
+            state <- 1L
+
+          } else if (state == 1L && z >= 0) {
+            .x$signal_exit[i] <- TRUE
+            state <- 0L
+          }
+        }
+
+        .x$holding[i] <- state
+      }
+
+      .x
+    }) |>
+    ungroup()
+}
+```
+
+```{r}
+# Tính state tuần tự trên toàn bộ lịch sử trước, sau đó mới lọc 2025 để trình bày.
+# Nhờ vậy trạng thái holding có thể được mang tiếp từ cuối 2024 sang đầu 2025.
+mr_data_full <- prices |>
+  add_bollinger(n = 20, k = 2) |>
+  add_reversion_signals()
+
+mr_data <- mr_data_full |>
+  dplyr::filter(
+    date >= as.Date("2025-01-01"),
+    date <= as.Date("2025-12-31")
+  )
+
+mr_data |>
+  dplyr::group_by(asset) |>
+  dplyr::slice_head(n = 10) |>
+  dplyr::ungroup() |>
+  dplyr::select(
+    asset, date, price, z_price,
+    signal_buy, signal_exit, holding
+  ) |>
+  knitr::kable(digits = 4)
+```
+
+```{r}
+#plot
+plot_reversion <- function(data, symbol_id) {
+
+  d <- data |>
+    dplyr::filter(asset == symbol_id)
+
+  ggplot(d, aes(x = date)) +
+
+    geom_ribbon(
+      aes(ymin = bb_lower, ymax = bb_upper),
+      fill = "lightblue", alpha = 0.3
+    ) +
+
+    geom_line(
+      aes(y = price, colour = "Giá"),
+      linewidth = 0.6
+    ) +
+
+    geom_line(
+      aes(y = ma20, colour = "MA20"),
+      linewidth = 0.6
+    ) +
+
+    geom_line(
+      aes(y = bb_lower, colour = "Dải dưới"),
+      linetype = 2
+    ) +
+
+    geom_line(
+      aes(y = bb_upper, colour = "Dải trên"),
+      linetype = 2
+    ) +
+
+    geom_point(
+      data = d |> filter(signal_buy),
+      aes(y = price, colour = "Mua"),
+      shape = 24,
+      size = 3
+    ) +
+
+    geom_point(
+      data = d |> filter(signal_exit),
+      aes(y = price, colour = "Thoát"),
+      shape = 25,
+      size = 3
+    ) +
+
+    scale_colour_manual(
+      values = c(
+        "Giá" = "black",
+        "MA20" = "blue",
+        "Dải dưới" = "grey50",
+        "Dải trên" = "grey50",
+        "Mua" = "green4",
+        "Thoát" = "red"
+      )
+    ) +
+
+    labs(
+      title = paste("Mean Reversion -", symbol_id),
+      x = "Ngày",
+      y = "Giá điều chỉnh",
+      colour = "Chỉ báo"
+    ) +
+
+    theme_minimal()
+}
+print(plot_reversion(mr_data, "JPM"))
+print(plot_reversion(mr_data, "BAC"))
+print(plot_reversion(mr_data, "GS"))
+```
+
+```{r}
+#Lập bẩng
+summary_table <- mr_data |>
+  dplyr::group_by(asset) |>
+  dplyr::summarise(
+    so_tin_hieu_mua = sum(signal_buy),
+    trang_thai_cuoi = dplyr::last(holding),
+    .groups = "drop"
+  )
+
+summary_table |>
+  knitr::kable(
+    caption = "chiến lược Mean Reversion năm 2025"
+  )
+```
+#C. Answer: ----
+1. Vì sao z<-2 không bảo đảm giá sẽ tăng trở lại?
+- Chỉ là tín hiệu cho thấy giá giảm mạnh so với mức trung bình gần đây, không bảo đảm giá sẽ phục hồi. 
+- Nếu thị trường đang trong xu hướng giảm mạnh hoặc có thông tin tiêu cực, giá có thể tiếp tục giảm thay vì quay về trung bình.
+2.Vì sao trạng thái nắm giữ không thể chỉ được xác định bằng điều kiện z<-2 ở từng ngày?
+- Vì trạng thái nắm giữ phụ thuộc vào trạng thái của phiên trước và tín hiệu giao dịch hiện tại.
+Khi z<-2, chiến lược phát sinh lệnh mua nếu chưa nắm giữ. Sau khi mua, cổ phiếu vẫn được giữ ngay cả khi z>=-2, cho đến khi z>=0 mới thoát vị thế. 
+3.Ngưỡng +-2 có phải là khoảng tin cậy 95% cho giá tương lai không?
+- Không. Ngưỡng +-2 chỉ xác định dải Bollinger dựa trên trung bình trượt và độ lệch chuẩn của 20 phiên giá trong quá khứ.
+- Quy tắc chỉ mang tính gần đúng khi dữ liệu có phân phối chuẩn.
+
+# Phần D
+```{r}
+# D. Proposal and Comparison ----
+# The task asks for two separate proposals, each with USD 10,000.
+initial_capital <- 10000
+
+# Use the latest date in 2025 shared by all three assets for BOTH strategies.
+latest_common_date <- prices_2025 |>
+  dplyr::group_by(date) |>
+  dplyr::summarise(n_assets = dplyr::n_distinct(asset), .groups = "drop") |>
+  dplyr::filter(n_assets == length(symbols)) |>
+  dplyr::summarise(latest_date = max(date)) |>
+  dplyr::pull(latest_date)
+
+if (length(latest_common_date) == 0L || is.na(latest_common_date)) {
+  stop("No common trading date found in 2025 for all assigned assets.")
+}
+
+cat("\nAllocation date:", as.character(latest_common_date), "\n")
+
+# D.1 Momentum: at most two qualifying stocks; rank by M60 descending,
+# with alphabetical ticker order breaking ties.
+momentum_latest <- momentum_data |>
+  dplyr::filter(date == latest_common_date)
+
+momentum_selected <- momentum_latest |>
+  dplyr::filter(
+    investment_signal == 1L,
+    is.finite(momentum)
+  ) |>
+  dplyr::arrange(dplyr::desc(momentum), asset) |>
+  dplyr::slice_head(n = 2L)
+
+n_momentum <- nrow(momentum_selected)
+
+if (n_momentum > 0L) {
+  momentum_allocation <- momentum_selected |>
+    dplyr::transmute(
+      Strategy = "Momentum",
+      Ticker = asset,
+      Status = "Momentum state = 1",
+      Weight = 1 / n_momentum,
+      Allocated_Capital_USD = initial_capital / n_momentum
+    )
+} else {
+  momentum_allocation <- tibble::tibble(
+    Strategy = "Momentum",
+    Ticker = "Cash",
+    Status = "No qualifying Momentum stock",
+    Weight = 1,
+    Allocated_Capital_USD = initial_capital
+  )
+}
+
+# D.2 Mean Reversion: choose all stocks whose holding state = 1 at the end date.
+# Differentiate a holding carried from an earlier session from a buy signal
+# that occurs on the final sample date.
+mr_latest <- mr_data |>
+  dplyr::filter(date == latest_common_date)
+
+mr_selected <- mr_latest |>
+  dplyr::filter(holding == 1L) |>
+  dplyr::arrange(asset)
+
+n_mr <- nrow(mr_selected)
+
+if (n_mr > 0L) {
+  mr_allocation <- mr_selected |>
+    dplyr::transmute(
+      Strategy = "Mean Reversion",
+      Ticker = asset,
+      Status = dplyr::if_else(
+        signal_buy,
+        "Holding; buy signal on final date",
+        "Holding from an earlier session"
+      ),
+      Weight = 1 / n_mr,
+      Allocated_Capital_USD = initial_capital / n_mr
+    )
+} else {
+  mr_allocation <- tibble::tibble(
+    Strategy = "Mean Reversion",
+    Ticker = "Cash",
+    Status = "No stock held at final date",
+    Weight = 1,
+    Allocated_Capital_USD = initial_capital
+  )
+}
+
+# D.3 Required allocation table: each strategy has its own USD 10,000 budget.
+allocation_table <- dplyr::bind_rows(
+  momentum_allocation,
+  mr_allocation
+) |>
+  dplyr::mutate(
+    Weight = round(Weight, 8),
+    Allocated_Capital_USD = round(Allocated_Capital_USD, 2)
+  ) |>
+  dplyr::select(
+    Strategy, Ticker, Status, Weight, Allocated_Capital_USD
+  )
+
+allocation_display <- allocation_table |>
+  dplyr::mutate(
+    Weight = scales::percent(Weight, accuracy = 0.01)
+  ) |>
+  dplyr::rename(
+    `Chiến lược` = Strategy,
+    `Mã cổ phiếu` = Ticker,
+    `Trạng thái cuối mẫu` = Status,
+    `Tỷ trọng` = Weight,
+    `Vốn phân bổ (USD)` = Allocated_Capital_USD
+  )
+
+cat("\n--- Proposed allocation at the final common date ---\n")
+print(allocation_display)
+
+# D.4 Validation: each separate proposal must total 100% and USD 10,000.
+allocation_check <- allocation_table |>
+  dplyr::group_by(Strategy) |>
+  dplyr::summarise(
+    Total_Weight = sum(Weight),
+    Total_Capital_USD = sum(Allocated_Capital_USD),
+    .groups = "drop"
+  )
+
+cat("\n--- Allocation validation ---\n")
+print(allocation_check)
+
+stopifnot(all(abs(allocation_check$Total_Weight - 1) < 1e-6))
+stopifnot(all(abs(allocation_check$Total_Capital_USD - initial_capital) < 1e-6))
+
+# D.5 Comparison helpers for the report. Đây là đề xuất phân bổ tại một ngày;
+# phần mô phỏng lịch sử nhiều phiên được triển khai riêng ở Phần E.
+momentum_tickers <- momentum_allocation |>
+  dplyr::filter(Ticker != "Cash") |>
+  dplyr::pull(Ticker)
+
+mr_tickers <- mr_allocation |>
+  dplyr::filter(Ticker != "Cash") |>
+  dplyr::pull(Ticker)
+
+comparison_summary <- tibble::tibble(
+  Metric = c(
+    "Selected Momentum tickers",
+    "Selected Mean Reversion tickers",
+    "Shared tickers"
+  ),
+  Result = c(
+    if (length(momentum_tickers) == 0L) "None (cash)" else paste(momentum_tickers, collapse = ", "),
+    if (length(mr_tickers) == 0L) "None (cash)" else paste(mr_tickers, collapse = ", "),
+    {
+      shared <- intersect(momentum_tickers, mr_tickers)
+      if (length(shared) == 0L) "None" else paste(shared, collapse = ", ")
+    }
+  )
+)
+
+cat("\n--- Strategy selection comparison ---\n")
+print(comparison_summary)
+```
+# Nhận xét 
+Dựa trên kết quả phân bổ vốn tại ngày cuối mẫu, hai chiến lược Momentum và Mean Reversion lựa chọn tài sản khác nhau. Momentum chọn hai cổ phiếu GS và BAC, trong khi Mean Reversion không có cổ phiếu nào thỏa mãn điều kiện nắm giữ nên đề xuất giữ toàn bộ vốn bằng tiền mặt. Do đó, hai phương án không có mã cổ phiếu chung.
+
+Sự khác biệt có thể lý giải do hai chiến lược dựa trên các nguyên tắc đầu tư khác nhau. Momentum ưu tiên cổ phiếu có xu hướng tăng, với điều kiện SMA20 lớn hơn SMA60 và lợi nhuận tích lũy 60 phiên dương. Còn Mean Reversion đầu tư dựa vào cơ hội của cổ phiếu có giá giảm mạnh tương đối so với mức trung bình gần đây, đồng thời chỉ duy trì vị thế khi trạng thái nắm giữ còn bằng 1. Vì vậy, việc Momentum lựa chọn GS và BAC trong khi Mean Reversion giữ tiền mặt cho thấy trạng thái tín hiệu khác nhau tại cuối mẫu.
+
+Với kết quả hiện tại, có thể ưu tiên Momentum như phương án đầu tư chủ động, vì hai cổ phiếu đã đáp ứng điều kiện lựa chọn. Tuy nhiên, điều này chưa chứng minh Momentum mang lại lợi nhuận cao hơn. Giữ tiền mặt theo Mean Reversion cũng là quyết định phù hợp khi không có mã nào thỏa mãn quy tắc.
+
+Trước khi kết luận về hiệu quả đầu tư, cần đánh giá lợi nhuận, độ biến động, tỷ lệ Sharpe, mức sụt giảm tối đa và chi phí giao dịch. Ngoài ra, cần kiểm tra độ ổn định của tín hiệu trên các giai đoạn thị trường khác nhau và kiểm định ngoài mẫu.
